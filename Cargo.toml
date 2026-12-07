@@ -1,0 +1,40 @@
+[package]
+name = "frostterm"
+version = "0.3.0"
+edition = "2024"
+description = "Lightweight GPU-accelerated frosted glass Linux terminal written in pure Rust"
+
+[dependencies]
+alacritty_terminal = "0.26.0"
+arboard = { version = "3.7", features = ["wayland-data-control"] }
+base64 = "0.22"
+bytemuck = { version = "1.25", features = ["derive"] }
+cosmic-text = "0.19.0"
+egui = { version = "0.38.0", features = ["default_fonts"] }
+egui-wgpu = { version = "0.38.0", default-features = false, features = ["wayland", "winit", "x11"] }
+egui-winit = { version = "0.38.0", default-features = false, features = ["clipboard", "links", "wayland", "x11"] }
+flate2 = "1.0"
+icy_sixel = "0.7.0"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+keyring = "4.2.0"
+libc = "0.2"
+log = "0.4"
+notify-rust = "4.19.0"
+parking_lot = "0.12"
+pollster = "0.4"
+portable-pty = "0.9.0"
+raw-window-handle = "0.6"
+regex = "1.11"
+serde = { version = "1.0", features = ["derive"] }
+sysinfo = "0.40.5"
+toml = "0.8"
+unicode-width = "0.2"
+wgpu = "30.0"
+winit = { version = "0.30.13", features = ["rwh_06", "x11", "wayland"] }
+x11rb = "0.14.0"
+zeroize = { version = "1.8", features = ["derive"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = true
