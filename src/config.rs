@@ -694,7 +694,7 @@ mod tests {
         assert!(!cfg.setup_completed);
         assert!(cfg.sharp_corners_when_snapped);
         assert!(cfg.opaque_when_snapped);
-        assert_eq!(display_version(), "0.03.000");
+        assert_eq!(format_display_version("0.3.0"), "0.03.000");
 
         let preset = ThemePreset::by_name("tokyo").expect("tokyo theme exists");
         cfg.apply_theme(&preset);

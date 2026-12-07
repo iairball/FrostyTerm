@@ -1,0 +1,130 @@
+name: Release (macOS & Linux)
+
+on:
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: "Version bump type"
+        required: true
+        default: "patch"
+        type: choice
+        options:
+          - patch
+          - minor
+          - major
+
+permissions:
+  contents: write
+
+jobs:
+  bump-version:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.bump.outputs.version }}
+      tag: ${{ steps.bump.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Bump version in Cargo.toml & Cargo.lock
+        id: bump
+        env:
+          BUMP: ${{ inputs.bump }}
+        run: |
+          python3 - << 'PY'
+          import os, re, pathlib
+          bump = os.environ["BUMP"]
+          p = pathlib.Path("Cargo.toml")
+          t = p.read_text()
+          m = re.search(r'(?m)^version\s*=\s*"(\d+)\.(\d+)\.(\d+)"', t)
+          maj, min_, pat = map(int, m.groups())
+          old_v = f"{maj}.{min_}.{pat}"
+          if bump == "major":
+              maj, min_, pat = maj + 1, 0, 0
+          elif bump == "minor":
+              min_, pat = min_ + 1, 0
+          else:
+              pat += 1
+          new_v = f"{maj}.{min_}.{pat}"
+          p.write_text(t[:m.start()] + f'version = "{new_v}"' + t[m.end():])
+          lp = pathlib.Path("Cargo.lock")
+          if lp.exists():
+              lt = lp.read_text()
+              lt = re.sub(
+                  r'(name = "frostterm"\nversion = ")' + re.escape(old_v) + r'"',
+                  rf'\g<1>{new_v}"',
+                  lt,
+                  count=1,
+              )
+              lp.write_text(lt)
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              out.write(f"version={new_v}\ntag=v{new_v}\n")
+          print(f"Bumped {old_v} -> {new_v}")
+          PY
+
+      - name: Commit version bump and push tag
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add Cargo.toml Cargo.lock
+          git commit -m "Release ${{ steps.bump.outputs.tag }} [skip ci]"
+          git tag "${{ steps.bump.outputs.tag }}"
+          git push origin HEAD:main
+          git push origin "${{ steps.bump.outputs.tag }}"
+
+  build:
+    needs: bump-version
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            asset: frostterm-macos-arm64.tar.gz
+          - os: ubuntu-latest
+            asset: frostterm-linux-x86_64.tar.gz
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.bump-version.outputs.tag }}
+
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libdbus-1-dev libfontconfig1-dev libfreetype6-dev libx11-dev libwayland-dev libxkbcommon-dev libxrandr-dev libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Run tests
+        run: cargo test
+
+      - name: Build release binary
+        run: cargo build --release
+
+      - name: Package binary
+        run: tar -czf "${{ matrix.asset }}" -C target/release frostterm
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.asset }}
+          path: ${{ matrix.asset }}
+
+  publish-release:
+    needs: [bump-version, build]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ needs.bump-version.outputs.tag }}
+          name: FrostTerm ${{ needs.bump-version.outputs.tag }}
+          files: dist/*.tar.gz
+          generate_release_notes: true
+          fail_on_unmatched_files: true
