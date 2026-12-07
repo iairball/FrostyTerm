@@ -518,7 +518,7 @@ impl Pane {
                         cmd_name,
                         dur.as_secs_f32()
                     );
-                    system::send_background_notification("FrostTerm — Command Complete", &body);
+                    system::send_background_notification("FrostyTerm — Command Complete", &body);
                     finished_notice = Some(body);
                 }
             }
@@ -918,14 +918,28 @@ impl HistoryStore {
             entries: VecDeque::with_capacity(2000),
             max_entries: 2000,
         };
-        // Seed from ~/.bash_history first, then overlay FrostTerm's own history.
+        // Seed from ~/.bash_history and ~/.zsh_history first, then overlay FrostyTerm's own history.
         if let Ok(home) = std::env::var("HOME") {
-            let bash_hist = PathBuf::from(home).join(".bash_history");
+            let home_dir = PathBuf::from(home);
+            let bash_hist = home_dir.join(".bash_history");
             if let Ok(raw) = fs::read_to_string(bash_hist) {
                 for line in raw.lines().rev().take(600).collect::<Vec<_>>().into_iter().rev() {
                     let t = line.trim();
                     if !t.is_empty() && !t.starts_with('#') {
                         store.push_dedup(t.to_string());
+                    }
+                }
+            }
+            let zsh_hist = home_dir.join(".zsh_history");
+            if let Ok(raw) = fs::read_to_string(zsh_hist) {
+                for line in raw.lines().rev().take(600).collect::<Vec<_>>().into_iter().rev() {
+                    let cmd = line
+                        .strip_prefix(": ")
+                        .and_then(|rest| rest.split_once(';').map(|(_, c)| c))
+                        .unwrap_or(line)
+                        .trim();
+                    if !cmd.is_empty() && !cmd.starts_with('#') {
+                        store.push_dedup(cmd.to_string());
                     }
                 }
             }

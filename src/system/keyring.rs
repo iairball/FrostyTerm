@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
 
-const KEYRING_SERVICE: &str = "frostterm";
+const KEYRING_SERVICE: &str = "frostyterm";
 const SUDO_ACCOUNT: &str = "sudo";
 const SUDO_CACHE_TTL: Duration = Duration::from_secs(5);
 

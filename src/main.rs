@@ -42,8 +42,8 @@ fn parse_cli_args() -> LaunchOptions {
             }
             "--help" | "-h" => {
                 println!(
-                    "FrostTerm — GPU-accelerated frosted Linux terminal\n\n\
-                     USAGE:\n  frostterm [OPTIONS]\n\n\
+                    "FrostyTerm — GPU-accelerated frosted Linux & macOS terminal\n\n\
+                     USAGE:\n  frostyterm [OPTIONS]\n\n\
                      OPTIONS:\n  \
                        -c, --config <PATH>            Use a custom config.toml file\n  \
                            --working-directory <DIR>  Start shell in directory\n  \

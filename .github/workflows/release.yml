@@ -6,9 +6,10 @@ on:
       bump:
         description: "Version bump type"
         required: true
-        default: "patch"
+        default: "none"
         type: choice
         options:
+          - none
           - patch
           - minor
           - major
@@ -17,18 +18,18 @@ permissions:
   contents: write
 
 jobs:
-  bump-version:
+  prepare-version:
     runs-on: ubuntu-latest
     outputs:
-      version: ${{ steps.bump.outputs.version }}
-      tag: ${{ steps.bump.outputs.tag }}
+      version: ${{ steps.version.outputs.version }}
+      tag: ${{ steps.version.outputs.tag }}
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
 
-      - name: Bump version in Cargo.toml & Cargo.lock
-        id: bump
+      - name: Prepare or bump version
+        id: version
         env:
           BUMP: ${{ inputs.bump }}
         run: |
@@ -38,56 +39,73 @@ jobs:
           p = pathlib.Path("Cargo.toml")
           t = p.read_text()
           m = re.search(r'(?m)^version\s*=\s*"(\d+)\.(\d+)\.(\d+)"', t)
+          if not m:
+              raise SystemExit("Could not find SemVer version in Cargo.toml")
           maj, min_, pat = map(int, m.groups())
           old_v = f"{maj}.{min_}.{pat}"
-          if bump == "major":
-              maj, min_, pat = maj + 1, 0, 0
-          elif bump == "minor":
-              min_, pat = min_ + 1, 0
+          if bump == "none":
+              new_v = old_v
           else:
-              pat += 1
-          new_v = f"{maj}.{min_}.{pat}"
-          p.write_text(t[:m.start()] + f'version = "{new_v}"' + t[m.end():])
-          lp = pathlib.Path("Cargo.lock")
-          if lp.exists():
-              lt = lp.read_text()
-              lt = re.sub(
-                  r'(name = "frostterm"\nversion = ")' + re.escape(old_v) + r'"',
-                  rf'\g<1>{new_v}"',
-                  lt,
-                  count=1,
-              )
-              lp.write_text(lt)
+              if bump == "major":
+                  maj, min_, pat = maj + 1, 0, 0
+              elif bump == "minor":
+                  min_, pat = min_ + 1, 0
+              else:
+                  pat += 1
+              new_v = f"{maj}.{min_}.{pat}"
+              p.write_text(t[:m.start()] + f'version = "{new_v}"' + t[m.end():])
+              lp = pathlib.Path("Cargo.lock")
+              if lp.exists():
+                  lt = lp.read_text()
+                  lt = re.sub(
+                      r'(name = "frostyterm"\nversion = ")' + re.escape(old_v) + r'"',
+                      rf'\g<1>{new_v}"',
+                      lt,
+                      count=1,
+                  )
+                  lp.write_text(lt)
+              print(f"Bumped {old_v} -> {new_v}")
           with open(os.environ["GITHUB_OUTPUT"], "a") as out:
               out.write(f"version={new_v}\ntag=v{new_v}\n")
-          print(f"Bumped {old_v} -> {new_v}")
+          print(f"Release version: {new_v} (tag v{new_v})")
           PY
 
       - name: Commit version bump and push tag
+        env:
+          BUMP: ${{ inputs.bump }}
+          TAG: ${{ steps.version.outputs.tag }}
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add Cargo.toml Cargo.lock
-          git commit -m "Release ${{ steps.bump.outputs.tag }} [skip ci]"
-          git tag "${{ steps.bump.outputs.tag }}"
-          git push origin HEAD:main
-          git push origin "${{ steps.bump.outputs.tag }}"
+          if [ "$BUMP" != "none" ]; then
+            git add Cargo.toml Cargo.lock
+            git commit -m "Release ${TAG} [skip ci]"
+            git push origin HEAD:main
+          fi
+          if ! git ls-remote --exit-code --tags origin "refs/tags/${TAG}" >/dev/null 2>&1; then
+            if ! git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
+              git tag "${TAG}"
+            fi
+            git push origin "${TAG}"
+          else
+            echo "Tag ${TAG} already exists on origin; reusing existing tag."
+          fi
 
   build:
-    needs: bump-version
+    needs: prepare-version
     strategy:
       fail-fast: false
       matrix:
         include:
           - os: macos-latest
-            asset: FrostTerm-macos-arm64.dmg
+            asset: FrostyTerm-macos-arm64.dmg
           - os: ubuntu-latest
-            asset: frostterm-linux-x86_64.tar.gz
+            asset: frostyterm-linux-x86_64.tar.gz
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ needs.bump-version.outputs.tag }}
+          ref: ${{ needs.prepare-version.outputs.tag }}
 
       - name: Install Linux build dependencies
         if: runner.os == 'Linux'
@@ -106,34 +124,36 @@ jobs:
       - name: Package macOS .dmg
         if: runner.os == 'macOS'
         env:
-          VERSION: ${{ needs.bump-version.outputs.version }}
+          VERSION: ${{ needs.prepare-version.outputs.version }}
         run: |
-          mkdir -p dmg_staging/FrostTerm.app/Contents/MacOS
-          cp target/release/frostterm dmg_staging/FrostTerm.app/Contents/MacOS/frostterm
-          chmod +x dmg_staging/FrostTerm.app/Contents/MacOS/frostterm
-          cat << PLIST > dmg_staging/FrostTerm.app/Contents/Info.plist
+          mkdir -p dmg_staging/FrostyTerm.app/Contents/MacOS
+          cp target/release/frostyterm dmg_staging/FrostyTerm.app/Contents/MacOS/frostyterm
+          chmod +x dmg_staging/FrostyTerm.app/Contents/MacOS/frostyterm
+          cat <<PLIST > dmg_staging/FrostyTerm.app/Contents/Info.plist
           <?xml version="1.0" encoding="UTF-8"?>
           <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
           <plist version="1.0">
           <dict>
-            <key>CFBundleName</key><string>FrostTerm</string>
-            <key>CFBundleDisplayName</key><string>FrostTerm</string>
-            <key>CFBundleIdentifier</key><string>com.iairball.frostterm</string>
+            <key>CFBundleName</key><string>FrostyTerm</string>
+            <key>CFBundleDisplayName</key><string>FrostyTerm</string>
+            <key>CFBundleIdentifier</key><string>com.iairball.frostyterm</string>
             <key>CFBundleVersion</key><string>${VERSION}</string>
             <key>CFBundleShortVersionString</key><string>${VERSION}</string>
-            <key>CFBundleExecutable</key><string>frostterm</string>
+            <key>CFBundleExecutable</key><string>frostyterm</string>
             <key>CFBundlePackageType</key><string>APPL</string>
             <key>NSHighResolutionCapable</key><true/>
           </dict>
           </plist>
           PLIST
-          codesign --force --deep --sign - dmg_staging/FrostTerm.app
+          sed -i '' 's/^          //' dmg_staging/FrostyTerm.app/Contents/Info.plist
+          plutil -lint dmg_staging/FrostyTerm.app/Contents/Info.plist
+          codesign --force --deep --sign - dmg_staging/FrostyTerm.app
           ln -s /Applications dmg_staging/Applications
-          hdiutil create -volname "FrostTerm" -srcfolder dmg_staging -ov -format UDZO "${{ matrix.asset }}"
+          hdiutil create -volname "FrostyTerm" -srcfolder dmg_staging -ov -format UDZO "${{ matrix.asset }}"
 
       - name: Package Linux .tar.gz
         if: runner.os == 'Linux'
-        run: tar -czf "${{ matrix.asset }}" -C target/release frostterm
+        run: tar -czf "${{ matrix.asset }}" -C target/release frostyterm
 
       - uses: actions/upload-artifact@v4
         with:
@@ -141,7 +161,7 @@ jobs:
           path: ${{ matrix.asset }}
 
   publish-release:
-    needs: [bump-version, build]
+    needs: [prepare-version, build]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
@@ -152,10 +172,10 @@ jobs:
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v3
         with:
-          tag_name: ${{ needs.bump-version.outputs.tag }}
-          name: FrostTerm ${{ needs.bump-version.outputs.tag }}
+          tag_name: ${{ needs.prepare-version.outputs.tag }}
+          name: FrostyTerm ${{ needs.prepare-version.outputs.tag }}
           files: |
-            dist/*.dmg
-            dist/*.tar.gz
+            dist/FrostyTerm-macos-arm64.dmg
+            dist/frostyterm-linux-x86_64.tar.gz
           generate_release_notes: true
           fail_on_unmatched_files: true

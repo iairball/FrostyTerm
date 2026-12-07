@@ -68,7 +68,7 @@ impl ExportModalState {
             };
             (p, md)
         } else {
-            (format!("{home}/Downloads/frostterm-export-{ts}.txt"), false)
+            (format!("{home}/Downloads/frostyterm-export-{ts}.txt"), false)
         };
         Self {
             path,
@@ -594,7 +594,7 @@ pub fn draw_help_modal(ctx: &egui::Context, cfg: &Config, actions: &mut Vec<UiAc
     let pal = UiPalette::from_config(cfg);
     let accent = pal.accent;
 
-    egui::Window::new("FrostTerm Help")
+    egui::Window::new("FrostyTerm Help")
         .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
         .fixed_size([700.0, 480.0])
         .collapsible(false)
@@ -604,7 +604,7 @@ pub fn draw_help_modal(ctx: &egui::Context, cfg: &Config, actions: &mut Vec<UiAc
         .show(ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new("FrostTerm Commands & Shortcuts")
+                    RichText::new("FrostyTerm Commands & Shortcuts")
                         .size(17.0)
                         .strong()
                         .color(accent),
@@ -616,12 +616,15 @@ pub fn draw_help_modal(ctx: &egui::Context, cfg: &Config, actions: &mut Vec<UiAc
                 });
             });
             ui.add_space(4.0);
+            let hint_line = if cfg!(target_os = "macos") {
+                "Drag window: top edge or Option + Left-Click · Open links/files: Cmd + Click · Cmd+C/V/T/W · Switch panes: Option + Arrows"
+            } else {
+                "Drag window: top edge or Alt + Left-Click · Open links/files: Ctrl + Click · Smart Ctrl+C · Switch panes: Alt + Arrows"
+            };
             ui.label(
-                RichText::new(
-                    "Drag window: top edge or Alt + Left-Click · Open links/files: Ctrl + Click · Smart Ctrl+C · Switch panes: Alt + Arrows",
-                )
-                .size(11.5)
-                .color(pal.text_muted),
+                RichText::new(hint_line)
+                    .size(11.5)
+                    .color(pal.text_muted),
             );
             ui.add_space(8.0);
 
@@ -739,7 +742,7 @@ pub fn draw_wayland_resize_modal(
 
 pub fn draw_toast(ctx: &egui::Context, cfg: &Config, message: &str) {
     let pal = UiPalette::from_config(cfg);
-    egui::Area::new(egui::Id::unique("frostterm_toast"))
+    egui::Area::new(egui::Id::unique("frostyterm_toast"))
         .anchor(Align2::RIGHT_BOTTOM, [-20.0, -20.0])
         .order(egui::Order::Tooltip)
         .show(ctx, |ui| {

@@ -142,9 +142,14 @@ impl UiPalette {
                     bb.saturating_sub(16),
                     215,
                 ),
-                border: Color32::from_rgba_unmultiplied(ar, ag, ab, 165),
+                border: Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 165),
                 subtle_border: Color32::from_rgba_unmultiplied(0, 0, 0, 34),
-                selection_bg: Color32::from_rgba_unmultiplied(ar, ag, ab, 44),
+                selection_bg: Color32::from_rgba_unmultiplied(
+                    accent.r(),
+                    accent.g(),
+                    accent.b(),
+                    44,
+                ),
                 warning: Color32::from_rgb(181, 105, 0),
             }
         } else {

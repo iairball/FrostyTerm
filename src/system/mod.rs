@@ -70,13 +70,13 @@ pub fn send_background_notification(title: &str, body: &str) {
         notif.summary(&title).body(&body);
         #[cfg(not(target_os = "macos"))]
         notif
-            .appname("FrostTerm")
+            .appname("FrostyTerm")
             .timeout(notify_rust::Timeout::Milliseconds(5000));
         let res = notif.show();
         #[cfg(target_os = "linux")]
         if res.is_err() {
             let _ = Command::new("notify-send")
-                .args(["-a", "FrostTerm", &title, &body])
+                .args(["-a", "FrostyTerm", &title, &body])
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .spawn();
@@ -99,7 +99,7 @@ pub fn set_as_default_terminal() -> DefaultTerminalResult {
         details: vec![
             "Automatic default-terminal registration is Linux-only (GNOME/update-alternatives)."
                 .to_string(),
-            "On macOS, launch FrostTerm directly or pin it to your Dock.".to_string(),
+            "On macOS, launch FrostyTerm directly or pin it to your Dock.".to_string(),
         ],
     }
 }
@@ -110,17 +110,17 @@ pub fn set_as_default_terminal() -> DefaultTerminalResult {
     let mut details = Vec::new();
     let mut ok = true;
 
-    let exe_path = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("frostterm"));
+    let exe_path = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("frostyterm"));
     let exe_str = exe_path.to_string_lossy().to_string();
 
-    // 1) Write ~/.local/share/applications/frostterm.desktop
+    // 1) Write ~/.local/share/applications/frostyterm.desktop
     let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
     let apps_dir = PathBuf::from(&home).join(".local/share/applications");
-    let desktop_path = apps_dir.join("frostterm.desktop");
+    let desktop_path = apps_dir.join("frostyterm.desktop");
     let desktop_contents = format!(
         "[Desktop Entry]\n\
-         Name=FrostTerm\n\
-         Comment=Lightweight GPU-accelerated frosted Linux terminal\n\
+         Name=FrostyTerm\n\
+         Comment=Lightweight GPU-accelerated frosted terminal\n\
          Exec=\"{exe_str}\"\n\
          Terminal=false\n\
          Type=Application\n\
@@ -196,7 +196,7 @@ pub fn set_as_default_terminal() -> DefaultTerminalResult {
 #[cfg(target_os = "linux")]
 fn bind_gnome_ctrl_alt_t(exe_str: &str) -> bool {
     let schema = "org.gnome.settings-daemon.plugins.media-keys";
-    let custom_path = "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/frostterm/";
+    let custom_path = "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/frostyterm/";
     let custom_schema =
         format!("org.gnome.settings-daemon.plugins.media-keys.custom-keybinding:{custom_path}");
 
@@ -243,7 +243,7 @@ fn bind_gnome_ctrl_alt_t(exe_str: &str) -> bool {
         .status()
         .is_ok_and(|s| s.success());
     let ok_name = Command::new("gsettings")
-        .args(["set", &custom_schema, "name", "FrostTerm"])
+        .args(["set", &custom_schema, "name", "FrostyTerm"])
         .status()
         .is_ok_and(|s| s.success());
     let ok_cmd = Command::new("gsettings")

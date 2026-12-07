@@ -1,6 +1,6 @@
 [package]
-name = "frostterm"
-version = "0.3.1"
+name = "frostyterm"
+version = "0.1.0"
 edition = "2024"
 description = "Lightweight GPU-accelerated frosted glass Linux and macOS terminal written in pure Rust"
 

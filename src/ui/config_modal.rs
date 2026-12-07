@@ -31,7 +31,7 @@ impl Default for ConfigModalState {
         let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
         Self {
             active_tab: ConfigTab::Appearance,
-            toml_path: format!("{home}/Downloads/frostterm-config.toml"),
+            toml_path: format!("{home}/Downloads/frostyterm-config.toml"),
             sudo_pw_draft: String::new(),
             status_msg: None,
         }
@@ -56,7 +56,7 @@ pub fn draw(
     let pal = UiPalette::from_config(cfg);
     let accent = pal.accent;
 
-    egui::Window::new("FrostTerm Settings")
+    egui::Window::new("FrostyTerm Settings")
         .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
         .fixed_size([690.0, 520.0])
         .collapsible(false)
@@ -66,7 +66,7 @@ pub fn draw(
         .show(ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new("FrostTerm Configuration")
+                    RichText::new("FrostyTerm Configuration")
                         .size(17.5)
                         .strong()
                         .color(accent),
@@ -179,20 +179,30 @@ pub fn draw(
                         {
                             changed = true;
                         }
-                        if ui
-                            .checkbox(
-                                &mut cfg.x11_compositor_blur,
-                                "Request X11 behind-window compositor blur",
-                            )
-                            .changed()
-                        {
-                            changed = true;
-                            need_x11_blur_refresh = true;
-                        }
-                        if display_server.is_wayland() {
+                        if cfg!(target_os = "linux") {
+                            if ui
+                                .checkbox(
+                                    &mut cfg.x11_compositor_blur,
+                                    "Request X11 behind-window compositor blur",
+                                )
+                                .changed()
+                            {
+                                changed = true;
+                                need_x11_blur_refresh = true;
+                            }
+                            if display_server.is_wayland() {
+                                ui.label(
+                                    RichText::new(
+                                        "Wayland note: GNOME 'Blur my Shell' controls behind-window blur on Wayland.",
+                                    )
+                                    .size(11.0)
+                                    .color(pal.text_muted),
+                                );
+                            }
+                        } else {
                             ui.label(
                                 RichText::new(
-                                    "Wayland note: GNOME 'Blur my Shell' controls behind-window blur on Wayland.",
+                                    "macOS uses native Metal transparent compositing behind borderless windows.",
                                 )
                                 .size(11.0)
                                 .color(pal.text_muted),
@@ -545,7 +555,7 @@ pub fn draw(
                                         Ok(()) => {
                                             state.sudo_pw_draft.zeroize();
                                             state.status_msg =
-                                                Some("sudo password saved to GNOME Keyring.".to_string());
+                                                Some("sudo password saved to OS Keyring.".to_string());
                                         }
                                         Err(e) => {
                                             state.status_msg = Some(format!("Keyring error: {e}"));
@@ -601,11 +611,11 @@ pub fn draw(
                                     .desired_width(420.0),
                             );
                             if ui.button("Browse...").clicked() {
-                                if let Some(picked) = try_zenity_file_dialog(&state.toml_path) {
+                                if let Some(picked) = try_native_file_dialog(&state.toml_path) {
                                     state.toml_path = picked;
                                 } else {
                                     state.status_msg = Some(
-                                        "zenity unavailable; type or paste the .toml path directly."
+                                        "File dialog unavailable; type or paste the .toml path directly."
                                             .to_string(),
                                     );
                                 }
@@ -633,24 +643,35 @@ pub fn draw(
                         });
 
                         ui.add_space(14.0);
-                        ui.label(RichText::new("Linux Desktop Integration").strong());
-                        ui.horizontal(|ui| {
-                            if ui
-                                .button(
-                                    RichText::new("Set as Default Terminal (update-alternatives + gsettings + Ctrl+Alt+T)")
-                                        .color(accent)
-                                        .strong(),
+                        if cfg!(target_os = "linux") {
+                            ui.label(RichText::new("Linux Desktop Integration").strong());
+                            ui.horizontal(|ui| {
+                                if ui
+                                    .button(
+                                        RichText::new("Set as Default Terminal (update-alternatives + gsettings + Ctrl+Alt+T)")
+                                            .color(accent)
+                                            .strong(),
+                                    )
+                                    .clicked()
+                                {
+                                    actions.push(UiAction::SetDefaultTerminal);
+                                }
+                            });
+                            if let Some(lines) = default_term_feedback {
+                                ui.add_space(6.0);
+                                for l in lines {
+                                    ui.label(RichText::new(l).size(11.5));
+                                }
+                            }
+                        } else {
+                            ui.label(RichText::new("macOS System Integration").strong());
+                            ui.label(
+                                RichText::new(
+                                    "Launch FrostyTerm.app from /Applications or Spotlight, and pin it to your Dock.",
                                 )
-                                .clicked()
-                            {
-                                actions.push(UiAction::SetDefaultTerminal);
-                            }
-                        });
-                        if let Some(lines) = default_term_feedback {
-                            ui.add_space(6.0);
-                            for l in lines {
-                                ui.label(RichText::new(l).size(11.5));
-                            }
+                                .size(11.5)
+                                .color(pal.text_muted),
+                            );
                         }
 
                         ui.add_space(12.0);
@@ -697,21 +718,43 @@ pub fn draw(
     let _ = ActiveModal::SetupWizard(SetupWizardState::default());
 }
 
-fn try_zenity_file_dialog(default_path: &str) -> Option<String> {
-    let out = Command::new("zenity")
-        .args([
-            "--file-selection",
-            "--title=Select FrostTerm TOML Config",
-            &format!("--filename={default_path}"),
-            "--file-filter=TOML files (*.toml)|*.toml",
-        ])
-        .output()
-        .ok()?;
-    if out.status.success() {
-        let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        if !s.is_empty() {
-            return Some(s);
+fn try_native_file_dialog(default_path: &str) -> Option<String> {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = default_path;
+        let out = Command::new("osascript")
+            .args([
+                "-e",
+                r#"POSIX path of (choose file of type {"toml"} with prompt "Select FrostyTerm TOML Config")"#,
+            ])
+            .output()
+            .ok()?;
+        if out.status.success() {
+            let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !s.is_empty() {
+                return Some(s);
+            }
         }
+        return None;
     }
-    None
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        let out = Command::new("zenity")
+            .args([
+                "--file-selection",
+                "--title=Select FrostyTerm TOML Config",
+                &format!("--filename={default_path}"),
+                "--file-filter=TOML files (*.toml)|*.toml",
+            ])
+            .output()
+            .ok()?;
+        if out.status.success() {
+            let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !s.is_empty() {
+                return Some(s);
+            }
+        }
+        None
+    }
 }

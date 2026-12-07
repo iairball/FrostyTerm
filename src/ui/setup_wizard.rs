@@ -1,4 +1,4 @@
-use crate::config::{CaretShape, Config};
+use crate::config::{CaretShape, Config, relative_luminance};
 use crate::system::keyring;
 use crate::system::x11_wayland::DisplayServer;
 use crate::ui::{UiAction, UiPalette, UiState};
@@ -44,7 +44,7 @@ pub fn draw(
         .show(ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new("Welcome to FrostTerm")
+                    RichText::new("Welcome to FrostyTerm")
                         .size(19.0)
                         .strong()
                         .color(accent),
@@ -91,7 +91,11 @@ pub fn draw(
                             let selected = cfg.accent_color == *rgb;
                             let btn = egui::Button::new(
                                 RichText::new(if selected { "*" } else { " " })
-                                    .color(Color32::BLACK)
+                                    .color(if relative_luminance(*rgb) > 0.42 {
+                                        Color32::BLACK
+                                    } else {
+                                        Color32::WHITE
+                                    })
                                     .strong(),
                             )
                             .fill(c)
@@ -145,42 +149,67 @@ pub fn draw(
                             .color(heading_col),
                     );
                     ui.add_space(6.0);
-                    ui.label(
-                        RichText::new(
-                            "Make FrostTerm your default Linux terminal emulator and bind Ctrl+Alt+T to launch it instantly.",
-                        )
-                        .color(heading_col),
-                    );
-                    ui.add_space(6.0);
-                    ui.label(
-                        RichText::new(format!(
-                            "Detected display server: {}{}",
-                            display_server.label(),
-                            if display_server.is_wayland() {
-                                " (Tip: GNOME 'Blur my Shell' extension enables compositor blur behind translucent windows)"
-                            } else {
-                                " (Full global window positioning & compositor blur hints active)"
-                            }
-                        ))
-                        .size(11.5)
-                        .color(subtext_col),
-                    );
-                    ui.add_space(12.0);
-                    if ui
-                        .button(
-                            RichText::new("Set as Default Terminal & Bind Ctrl+Alt+T")
-                                .color(accent)
-                                .strong(),
-                        )
-                        .clicked()
-                    {
-                        actions.push(UiAction::SetDefaultTerminal);
-                    }
-                    if let Some(lines) = default_term_feedback {
-                        ui.add_space(8.0);
-                        for line in lines {
-                            ui.label(RichText::new(line).size(11.5).color(subtext_col));
+                    if cfg!(target_os = "linux") {
+                        ui.label(
+                            RichText::new(
+                                "Make FrostyTerm your default Linux terminal emulator and bind Ctrl+Alt+T to launch it instantly.",
+                            )
+                            .color(heading_col),
+                        );
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new(format!(
+                                "Detected display server: {}{}",
+                                display_server.label(),
+                                if display_server.is_wayland() {
+                                    " (Tip: GNOME 'Blur my Shell' extension enables compositor blur behind translucent windows)"
+                                } else {
+                                    " (Full global window positioning & compositor blur hints active)"
+                                }
+                            ))
+                            .size(11.5)
+                            .color(subtext_col),
+                        );
+                        ui.add_space(12.0);
+                        if ui
+                            .button(
+                                RichText::new("Set as Default Terminal & Bind Ctrl+Alt+T")
+                                    .color(accent)
+                                    .strong(),
+                            )
+                            .clicked()
+                        {
+                            actions.push(UiAction::SetDefaultTerminal);
                         }
+                        if let Some(lines) = default_term_feedback {
+                            ui.add_space(8.0);
+                            for line in lines {
+                                ui.label(RichText::new(line).size(11.5).color(subtext_col));
+                            }
+                        }
+                    } else {
+                        ui.label(
+                            RichText::new(
+                                "FrostyTerm is configured for macOS Metal transparent compositing.",
+                            )
+                            .color(heading_col),
+                        );
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new(
+                                "Shortcuts active: Cmd+C (Copy), Cmd+V (Paste), Cmd+T (New Tab), Cmd+W (Close), Cmd+Click (Open Link/File).",
+                            )
+                            .size(11.5)
+                            .color(subtext_col),
+                        );
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new(
+                                "Tip: Keep FrostyTerm.app in /Applications and pin it to your Dock for quick launch.",
+                            )
+                            .size(11.5)
+                            .color(subtext_col),
+                        );
                     }
                 }
                 _ => {
@@ -197,7 +226,7 @@ pub fn draw(
                     );
                     ui.label(
                         RichText::new(
-                            "Passwords are NEVER stored in plain text — they live exclusively inside your OS Secret Service (GNOME Keyring).",
+                            "Passwords are NEVER stored in plain text — they live exclusively inside your OS Keyring (GNOME Keyring / macOS Keychain).",
                         )
                         .size(11.5)
                         .color(subtext_col),
@@ -228,9 +257,9 @@ pub fn draw(
                                     Ok(()) => {
                                         state.sudo_password_input.zeroize();
                                         state.keyring_status_msg =
-                                            Some("Saved securely to GNOME Keyring.".to_string());
+                                            Some("Saved securely to OS Keyring.".to_string());
                                         actions.push(UiAction::ShowToast(
-                                            "sudo password saved to GNOME Keyring.".to_string(),
+                                            "sudo password saved to OS Keyring.".to_string(),
                                         ));
                                     }
                                     Err(e) => {

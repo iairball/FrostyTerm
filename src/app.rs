@@ -144,7 +144,7 @@ impl App {
         initial_command: Option<String>,
     ) {
         let attrs = WindowAttributes::default()
-            .with_title("FrostTerm")
+            .with_title("FrostyTerm")
             .with_transparent(true)
             .with_decorations(false)
             .with_inner_size(LogicalSize::new(1060.0, 660.0))
@@ -293,7 +293,7 @@ impl App {
             .unwrap_or(PhysicalPosition::new(0, 0));
 
         let attrs = WindowAttributes::default()
-            .with_title("FrostTerm Resize Area")
+            .with_title("FrostyTerm Resize Area")
             .with_transparent(true)
             .with_decorations(false)
             .with_window_level(WindowLevel::AlwaysOnTop)
@@ -1483,7 +1483,7 @@ impl App {
                 painter.text(
                     screen.center(),
                     egui::Align2::CENTER_CENTER,
-                    "Click and drag an area on the screen to resize & position FrostTerm\n(Esc or Right-Click to cancel)",
+                    "Click and drag an area on the screen to resize & position FrostyTerm\n(Esc or Right-Click to cancel)",
                     egui::FontId::proportional(17.0),
                     egui::Color32::WHITE,
                 );
@@ -1744,7 +1744,7 @@ impl App {
                             .current_cwd()
                             .map(|p| p.display().to_string())
                             .unwrap_or_else(|| "~".to_string());
-                        format!("# FrostTerm Export\n\n- **CWD:** `{cwd}`\n\n```text\n{raw}\n```\n")
+                        format!("# FrostyTerm Export\n\n- **CWD:** `{cwd}`\n\n```text\n{raw}\n```\n")
                     } else {
                         raw
                     };
@@ -2036,20 +2036,20 @@ impl App {
                 if let Some(tw) = self.windows.get_mut(&wid) {
                     tw.refresh_snap_state(&self.cfg, None);
                     tw.sync_x11_blur(&self.cfg);
-                    let reloaded_shell = if let Some(pane) = tw.active_pane_mut()
+                    let reloaded_rc = if let Some(pane) = tw.active_pane_mut()
                         && !pane.is_alt_screen()
                         && !pane.pty.is_foreground_busy()
-                        && pane.pty.is_bash_shell()
+                        && let Some((cmd_bytes, rc_label)) = pane.pty.shell_rc_reload()
                     {
-                        pane.pty.write_bytes(b"source ~/.bashrc\n");
-                        true
+                        pane.pty.write_bytes(cmd_bytes);
+                        Some(rc_label)
                     } else {
-                        false
+                        None
                     };
-                    tw.ui.show_toast(if reloaded_shell {
-                        "Reloaded FrostTerm config & ~/.bashrc"
+                    tw.ui.show_toast(if let Some(rc_label) = reloaded_rc {
+                        format!("Reloaded FrostyTerm config & {rc_label}")
                     } else {
-                        "Reloaded FrostTerm config"
+                        "Reloaded FrostyTerm config".to_string()
                     });
                 }
             }
@@ -2085,7 +2085,11 @@ impl App {
                     return;
                 };
                 let snap = mon.snapshot();
-                let ansi = format_ansi_snapshot(&snap, self.cfg.accent_color);
+                let ansi = format_ansi_snapshot(
+                    &snap,
+                    self.cfg.accent_color,
+                    self.cfg.is_light_theme(),
+                );
                 if let Some(tw) = self.windows.get_mut(&wid)
                     && let Some(pane) = tw.active_pane_mut()
                 {

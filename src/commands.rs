@@ -127,7 +127,7 @@ pub const SLASH_COMMANDS: &[SlashCommandSpec] = &[
     SlashCommandSpec {
         name: "/reload",
         usage: "/reload",
-        description: "Reload FrostTerm config and run source ~/.bashrc",
+        description: "Reload FrostyTerm config and source ~/.bashrc or ~/.zshrc",
         category: CommandCategory::Tools,
     },
     SlashCommandSpec {

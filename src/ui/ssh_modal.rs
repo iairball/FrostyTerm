@@ -1,7 +1,7 @@
 use crate::config::Config;
 use crate::system::keyring::{self, SshCatalog, SshHost, generate_host_id};
 use crate::ui::{UiAction, UiPalette, UiState};
-use egui::{Align2, Color32, CornerRadius, Key, RichText, Stroke};
+use egui::{Align2, CornerRadius, Key, RichText, Stroke};
 use zeroize::Zeroize;
 
 #[derive(Debug, Clone, Default)]

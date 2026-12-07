@@ -68,7 +68,7 @@ pub fn draw_top_bar(
     let side_pad = cfg.inner_padding.max(14.0);
 
     ctx.root_ui(|ui| {
-        egui::Panel::top("frostterm_tab_bar")
+        egui::Panel::top("frostyterm_tab_bar")
             .frame(
                 egui::Frame::NONE
                     .fill(Color32::TRANSPARENT)

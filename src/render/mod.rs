@@ -135,7 +135,7 @@ impl GpuContext {
         let adapter_name = adapter.get_info().name;
 
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            label: Some("frostterm_device"),
+            label: Some("frostyterm_device"),
             ..Default::default()
         }))
         .map_err(|e| format!("Failed creating wgpu device: {e}"))?;
@@ -818,7 +818,7 @@ impl WindowRenderer {
         let mut encoder = gpu
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("frostterm_encoder"),
+                label: Some("frostyterm_encoder"),
             });
 
         // Update egui textures & buffers

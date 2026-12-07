@@ -188,11 +188,23 @@ fn bar(percent: f32, width: usize) -> String {
     format!("{}{}", "█".repeat(filled), "░".repeat(empty))
 }
 
-pub fn format_ansi_snapshot(snap: &SysSnapshot, accent: [u8; 3]) -> String {
-    let [ar, ag, ab] = accent;
+pub fn format_ansi_snapshot(snap: &SysSnapshot, accent: [u8; 3], is_light: bool) -> String {
+    let [ar, ag, ab] = if is_light {
+        [(accent[0] as f32 * 0.72) as u8, (accent[1] as f32 * 0.72) as u8, (accent[2] as f32 * 0.72) as u8]
+    } else {
+        accent
+    };
     let acc = format!("\x1b[38;2;{ar};{ag};{ab}m");
-    let dim = "\x1b[38;2;150;162;182m";
-    let val = "\x1b[1;38;2;240;246;255m";
+    let dim = if is_light {
+        "\x1b[38;2;88;106;114m"
+    } else {
+        "\x1b[38;2;150;162;182m"
+    };
+    let val = if is_light {
+        "\x1b[1;38;2;28;40;48m"
+    } else {
+        "\x1b[1;38;2;240;246;255m"
+    };
     let rst = "\x1b[0m";
 
     let up_h = snap.uptime_secs / 3600;
@@ -239,7 +251,7 @@ pub fn format_ansi_snapshot(snap: &SysSnapshot, accent: [u8; 3]) -> String {
 
     format!(
         "\r\n\
-         {acc}╭─ FrostTerm System Snapshot {dim}(up {up_h}h {up_m:02}m){rst}\r\n\
+         {acc}╭─ FrostyTerm System Snapshot {dim}(up {up_h}h {up_m:02}m){rst}\r\n\
          {acc}│  CPU {rst} {acc}{cpu_bar}{rst} {val}{:5.1}%{rst}  {dim}{} ({} threads){rst}\r\n\
          {acc}│  RAM {rst} {acc}{ram_bar}{rst} {val}{:5.1}%{rst}  {dim}{:.2} / {:.2} GiB{swap_note}{rst}\r\n\
          {gpu_line}\r\n\

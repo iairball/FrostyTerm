@@ -1,7 +1,7 @@
 use crate::config::Config;
 use crate::ui::overlays::expand_tilde;
 use crate::ui::{UiAction, UiPalette, UiState};
-use egui::{Align2, Color32, Key, Modifiers, RichText};
+use egui::{Align2, Key, Modifiers, RichText};
 use std::fs;
 use std::path::PathBuf;
 
@@ -18,7 +18,7 @@ impl Default for PythonPadState {
     fn default() -> Self {
         let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
         Self {
-            code: "def main():\n    print(\"Hello from FrostTerm Python scratchpad!\")\n\nif __name__ == \"__main__\":\n    main()\n".to_string(),
+            code: "def main():\n    print(\"Hello from FrostyTerm Python scratchpad!\")\n\nif __name__ == \"__main__\":\n    main()\n".to_string(),
             save_path: format!("{home}/Downloads/scratch.py"),
             modified: false,
             status_msg: None,
@@ -202,7 +202,7 @@ pub fn draw(
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis())
             .unwrap_or(0);
-        let tmp_path = tmp_dir.join(format!("frostterm_scratch_{ts}.py"));
+        let tmp_path = tmp_dir.join(format!("frostyterm_scratch_{ts}.py"));
         match save_python_file(&tmp_path, &state.code) {
             Ok(()) => {
                 let cmd = format!("python3 '{}'\n", tmp_path.to_string_lossy().replace('\'', "'\\''"));

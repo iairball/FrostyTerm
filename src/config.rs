@@ -531,20 +531,20 @@ impl Config {
         if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME")
             && !xdg.is_empty()
         {
-            return PathBuf::from(xdg).join("frostterm");
+            return PathBuf::from(xdg).join("frostyterm");
         }
         let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
-        PathBuf::from(home).join(".config").join("frostterm")
+        PathBuf::from(home).join(".config").join("frostyterm")
     }
 
     pub fn data_dir() -> PathBuf {
         if let Ok(xdg) = std::env::var("XDG_DATA_HOME")
             && !xdg.is_empty()
         {
-            return PathBuf::from(xdg).join("frostterm");
+            return PathBuf::from(xdg).join("frostyterm");
         }
         let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
-        PathBuf::from(home).join(".local").join("share").join("frostterm")
+        PathBuf::from(home).join(".local").join("share").join("frostyterm")
     }
 
     pub fn default_config_path() -> PathBuf {
@@ -694,6 +694,7 @@ mod tests {
         assert!(!cfg.setup_completed);
         assert!(cfg.sharp_corners_when_snapped);
         assert!(cfg.opaque_when_snapped);
+        assert_eq!(display_version(), "0.01.000");
         assert_eq!(format_display_version("0.3.0"), "0.03.000");
 
         let preset = ThemePreset::by_name("tokyo").expect("tokyo theme exists");
