@@ -113,7 +113,7 @@ impl GpuContext {
         display_handle: Option<Box<dyn wgpu::wgt::WgpuHasDisplayHandle>>,
     ) -> Result<(Self, WindowRenderer), String> {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::VULKAN | wgpu::Backends::GL,
+            backends: wgpu::Backends::PRIMARY | wgpu::Backends::GL,
             flags: wgpu::InstanceFlags::default(),
             memory_budget_thresholds: wgpu::MemoryBudgetThresholds::default(),
             backend_options: wgpu::BackendOptions::default(),

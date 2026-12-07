@@ -25,8 +25,8 @@ sudo apt install -y build-essential pkg-config libdbus-1-dev libfontconfig1-dev 
 
 ### Build & Run
 ```bash
-git clone [https://github.com/iairball/FrostTerm.git](https://github.com/iairball/FrostTerm.git)
-cd FrostTerm
+git clone https://github.com/iairball/FrostyTerm.git
+cd FrostyTerm
 cargo build --release
 ./target/release/frostterm
 ```
@@ -52,13 +52,13 @@ cargo run --release
    ```
 2. Install [Rust](https://rustup.rs/):
    ```bash
-   curl --proto '=https' --tlsv1.2 -sSf [https://sh.rustup.rs](https://sh.rustup.rs) | sh
+   curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
    ```
 
 ### Build & Run from Source
 ```bash
-git clone [https://github.com/iairball/FrostTerm.git](https://github.com/iairball/FrostTerm.git)
-cd FrostTerm
+git clone https://github.com/iairball/FrostyTerm.git
+cd FrostyTerm
 cargo build --release
 ./target/release/frostterm
 ```

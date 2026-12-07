@@ -2,12 +2,16 @@ pub mod keyring;
 pub mod sysinfo_snap;
 pub mod x11_wayland;
 
+#[cfg(target_os = "linux")]
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(target_os = "linux")]
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
 pub fn open_url(url: &str) {
-    let _ = Command::new("xdg-open")
+    let opener = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
+    let _ = Command::new(opener)
         .arg(url)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -49,7 +53,8 @@ pub fn open_file_in_editor(path: &Path, editor_override: &str) {
         return;
     }
 
-    let _ = Command::new("xdg-open")
+    let opener = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
+    let _ = Command::new(opener)
         .arg(path)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -61,12 +66,14 @@ pub fn send_background_notification(title: &str, body: &str) {
     let title = title.to_string();
     let body = body.to_string();
     std::thread::spawn(move || {
-        let res = notify_rust::Notification::new()
-            .summary(&title)
-            .body(&body)
+        let mut notif = notify_rust::Notification::new();
+        notif.summary(&title).body(&body);
+        #[cfg(not(target_os = "macos"))]
+        notif
             .appname("FrostTerm")
-            .timeout(notify_rust::Timeout::Milliseconds(5000))
-            .show();
+            .timeout(notify_rust::Timeout::Milliseconds(5000));
+        let res = notif.show();
+        #[cfg(target_os = "linux")]
         if res.is_err() {
             let _ = Command::new("notify-send")
                 .args(["-a", "FrostTerm", &title, &body])
@@ -74,6 +81,8 @@ pub fn send_background_notification(title: &str, body: &str) {
                 .stderr(Stdio::null())
                 .spawn();
         }
+        #[cfg(not(target_os = "linux"))]
+        let _ = res;
     });
 }
 
@@ -83,7 +92,20 @@ pub struct DefaultTerminalResult {
     pub details: Vec<String>,
 }
 
+#[cfg(not(target_os = "linux"))]
+pub fn set_as_default_terminal() -> DefaultTerminalResult {
+    DefaultTerminalResult {
+        success: false,
+        details: vec![
+            "Automatic default-terminal registration is Linux-only (GNOME/update-alternatives)."
+                .to_string(),
+            "On macOS, launch FrostTerm directly or pin it to your Dock.".to_string(),
+        ],
+    }
+}
+
 /// Installs desktop entry, updates GNOME gsettings + Ctrl+Alt+T shortcut, and configures update-alternatives.
+#[cfg(target_os = "linux")]
 pub fn set_as_default_terminal() -> DefaultTerminalResult {
     let mut details = Vec::new();
     let mut ok = true;
@@ -171,6 +193,7 @@ pub fn set_as_default_terminal() -> DefaultTerminalResult {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn bind_gnome_ctrl_alt_t(exe_str: &str) -> bool {
     let schema = "org.gnome.settings-daemon.plugins.media-keys";
     let custom_path = "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/frostterm/";

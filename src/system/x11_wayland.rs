@@ -1,12 +1,17 @@
-use raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle};
+use raw_window_handle::{HasDisplayHandle, RawDisplayHandle};
+#[cfg(target_os = "linux")]
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::Window;
+#[cfg(target_os = "linux")]
 use x11rb::connection::Connection;
+#[cfg(target_os = "linux")]
 use x11rb::protocol::xproto::{AtomEnum, ConnectionExt, PropMode};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DisplayServer {
     X11,
     Wayland,
+    MacOs,
     Other,
 }
 
@@ -15,6 +20,7 @@ impl DisplayServer {
         match window.display_handle().map(|h| h.as_raw()) {
             Ok(RawDisplayHandle::Xlib(_)) | Ok(RawDisplayHandle::Xcb(_)) => DisplayServer::X11,
             Ok(RawDisplayHandle::Wayland(_)) => DisplayServer::Wayland,
+            Ok(RawDisplayHandle::AppKit(_)) => DisplayServer::MacOs,
             _ => DisplayServer::Other,
         }
     }
@@ -27,20 +33,20 @@ impl DisplayServer {
         match self {
             DisplayServer::X11 => "X11",
             DisplayServer::Wayland => "Wayland",
-            DisplayServer::Other => "Linux",
+            DisplayServer::MacOs => "macOS",
+            DisplayServer::Other => "Other",
         }
     }
 }
 
 /// Applies X11 compositor hints for behind-window blur and zero shadow/frame extents.
-/// On Wayland, compositor blur is managed by the compositor (e.g., GNOME "Blur my Shell"),
-/// so this cleanly no-ops on Wayland.
+/// Cleanly no-ops on Wayland and macOS.
+#[cfg(target_os = "linux")]
 pub fn apply_window_compositor_hints(window: &Window, enable_blur: bool) {
     let Some((xid, conn, _screen_num)) = connect_x11_window(window) else {
         return;
     };
 
-    // Zero _GTK_FRAME_EXTENTS so GNOME/Mutter doesn't treat transparent borders as drop shadow regions.
     if let Ok(atom_reply) = conn.intern_atom(false, b"_GTK_FRAME_EXTENTS")
         && let Ok(atom) = atom_reply.reply()
     {
@@ -57,7 +63,6 @@ pub fn apply_window_compositor_hints(window: &Window, enable_blur: bool) {
         );
     }
 
-    // Request compositor blur behind the window for X11 compositors (Picom, KWin, etc.).
     if let Ok(atom_reply) = conn.intern_atom(false, b"_KDE_NET_WM_BLUR_BEHIND_REGION")
         && let Ok(atom) = atom_reply.reply()
     {
@@ -80,6 +85,9 @@ pub fn apply_window_compositor_hints(window: &Window, enable_blur: bool) {
     let _ = conn.flush();
 }
 
+#[cfg(not(target_os = "linux"))]
+pub fn apply_window_compositor_hints(_window: &Window, _enable_blur: bool) {}
+
 /// Returns whether the window is snapped/tiled to a screen edge, maximized, or fullscreen.
 pub fn detect_window_snapped_or_tiled(window: &Window, display_server: DisplayServer) -> bool {
     if window.is_maximized() || window.fullscreen().is_some() {
@@ -87,11 +95,13 @@ pub fn detect_window_snapped_or_tiled(window: &Window, display_server: DisplaySe
     }
 
     match display_server {
+        #[cfg(target_os = "linux")]
         DisplayServer::X11 => detect_x11_snapped_or_tiled(window),
-        DisplayServer::Wayland | DisplayServer::Other => detect_wayland_snapped_or_tiled(window),
+        _ => detect_wayland_snapped_or_tiled(window),
     }
 }
 
+#[cfg(target_os = "linux")]
 fn connect_x11_window(window: &Window) -> Option<(u32, x11rb::rust_connection::RustConnection, usize)> {
     let raw_win = window.window_handle().ok()?;
     let xid: u32 = match raw_win.as_raw() {
@@ -103,6 +113,7 @@ fn connect_x11_window(window: &Window) -> Option<(u32, x11rb::rust_connection::R
     Some((xid, conn, screen_num))
 }
 
+#[cfg(target_os = "linux")]
 fn detect_x11_snapped_or_tiled(window: &Window) -> bool {
     let Some((xid, conn, screen_num)) = connect_x11_window(window) else {
         return detect_wayland_snapped_or_tiled(window);
@@ -140,7 +151,6 @@ fn detect_x11_snapped_or_tiled(window: &Window) -> bool {
         return true;
     }
 
-    // Fallback: check outer window geometry against root _NET_WORKAREA.
     if let Some(screen) = conn.setup().roots.get(screen_num)
         && let Some(workarea_atom) = c_workarea.and_then(|c| c.reply().ok()).map(|r| r.atom)
         && let Ok(wa_cookie) = conn.get_property(false, screen.root, workarea_atom, AtomEnum::CARDINAL, 0, 128)
@@ -218,9 +228,6 @@ fn detect_wayland_snapped_or_tiled(window: &Window) -> bool {
     )
 }
 
-/// Bitmask of Mutter/GTK `_GTK_EDGE_CONSTRAINTS` TILED bits:
-/// bit 0 = TOP_TILED, bit 2 = RIGHT_TILED, bit 4 = BOTTOM_TILED, bit 6 = LEFT_TILED.
-/// Floating resizable windows have bits 1,3,5,7 (0xAA = 170) and zero TILED bits.
 pub fn has_gtk_tiled_edge(constraints: u32) -> bool {
     const GTK_EDGE_TILED_MASK: u32 = (1 << 0) | (1 << 2) | (1 << 4) | (1 << 6); // 0x55
     (constraints & GTK_EDGE_TILED_MASK) != 0
@@ -251,7 +258,6 @@ pub fn is_size_snapped_to_monitor(win_w: u32, win_h: u32, mon_w: u32, mon_h: u32
     if win_w == 0 || win_h == 0 || mon_w == 0 || mon_h == 0 {
         return false;
     }
-    // High coverage >=93% height avoids false-positives on default 1060x660 windows on 720p displays.
     if (win_h as u64) * 100 >= (mon_h as u64) * 93 {
         return true;
     }
@@ -269,10 +275,8 @@ mod tests {
 
     #[test]
     fn gtk_edge_constraints_distinguishes_floating_from_tiled() {
-        // Floating resizable window on GNOME/Mutter: all *_RESIZABLE bits (0xAA = 170)
         assert!(!has_gtk_tiled_edge(0));
         assert!(!has_gtk_tiled_edge(170));
-        // Maximized (0x55 = 85), left-half tiled (89), right-half tiled (149), top-left quarter (65)
         assert!(has_gtk_tiled_edge(85));
         assert!(has_gtk_tiled_edge(89));
         assert!(has_gtk_tiled_edge(149));
@@ -281,22 +285,18 @@ mod tests {
 
     #[test]
     fn x11_workarea_rect_snap_detection_handles_edges_and_floating() {
-        // 1920x1048 workarea with 32px GNOME top bar
         let area = (0, 32, 1920, 1048);
         assert!(is_rect_snapped_to_bounds((0, 32, 960, 1048), area));
         assert!(is_rect_snapped_to_bounds((960, 32, 960, 1048), area));
         assert!(is_rect_snapped_to_bounds((0, 32, 1920, 524), area));
-        // Floating window in center or too small must not match
         assert!(!is_rect_snapped_to_bounds((120, 100, 1060, 660), area));
         assert!(!is_rect_snapped_to_bounds((120, 32, 900, 900), area));
     }
 
     #[test]
     fn wayland_monitor_fallback_detects_snapped_without_triggering_default_floating() {
-        // Default 1060x660 floating window on 1920x1080 and 1280x720
         assert!(!is_size_snapped_to_monitor(1060, 660, 1920, 1080));
         assert!(!is_size_snapped_to_monitor(1060, 660, 1280, 720));
-        // Left/right half snap and docked tall half snap on 1920x1080
         assert!(is_size_snapped_to_monitor(960, 1048, 1920, 1080));
         assert!(is_size_snapped_to_monitor(925, 976, 1920, 1080));
         assert!(is_size_snapped_to_monitor(1920, 976, 1920, 1080));

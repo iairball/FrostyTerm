@@ -744,8 +744,8 @@ impl ApplicationHandler for App {
                         return;
                     }
 
-                    // Ctrl + Click on highlighted URL / file path
-                    if tw.modifiers.control_key()
+                    // Ctrl + Click (or Cmd + Click on macOS) on highlighted URL / file path
+                    if is_link_modifier(tw.modifiers)
                         && let Some((_, link)) = &tw.hovered_link
                     {
                         match &link.target {
@@ -1065,7 +1065,41 @@ impl ApplicationHandler for App {
                     }
                 } else {
                     // 3) Global / Terminal shortcuts
-                    if mods.control_key() && mods.shift_key() {
+                    #[cfg(target_os = "macos")]
+                    if mods.super_key() && !mods.control_key() && !mods.alt_key() {
+                        match &event.logical_key {
+                            Key::Character(c) if c.eq_ignore_ascii_case("c") => {
+                                if let Some(pane) = tw.active_pane_mut()
+                                    && let Some(text) = pane.selected_text()
+                                    && let Ok(mut cb) = arboard::Clipboard::new()
+                                {
+                                    let _ = cb.set_text(text);
+                                    pane.clear_selection();
+                                    tw.ui.show_toast("Copied to clipboard.");
+                                }
+                                return;
+                            }
+                            Key::Character(c) if c.eq_ignore_ascii_case("v") => {
+                                if let Ok(mut cb) = arboard::Clipboard::new()
+                                    && let Ok(txt) = cb.get_text()
+                                    && let Some(pane) = tw.active_pane_mut()
+                                {
+                                    paste_to_pane(pane, &txt);
+                                }
+                                return;
+                            }
+                            Key::Character(c) if c.eq_ignore_ascii_case("t") => {
+                                pending_actions.push(UiAction::NewTab);
+                            }
+                            Key::Character(c) if c.eq_ignore_ascii_case("w") => {
+                                pending_actions
+                                    .push(UiAction::RunSlashCommand(ParsedSlashCommand::Exit));
+                            }
+                            _ => {}
+                        }
+                    }
+
+                    if pending_actions.is_empty() && mods.control_key() && mods.shift_key() {
                         match &event.logical_key {
                             Key::Character(c) if c.eq_ignore_ascii_case("c") => {
                                 if let Some(pane) = tw.active_pane_mut()
@@ -1929,11 +1963,11 @@ impl App {
                 }
             }
             ParsedSlashCommand::Resize => {
-                let is_wayland = self
+                let is_x11 = self
                     .windows
                     .get(&wid)
-                    .is_some_and(|tw| tw.display_server.is_wayland());
-                if !is_wayland && let Some(el) = event_loop {
+                    .is_some_and(|tw| tw.display_server == DisplayServer::X11);
+                if is_x11 && let Some(el) = event_loop {
                     self.spawn_resize_overlay(el, wid);
                 } else if let Some(tw) = self.windows.get_mut(&wid) {
                     let sz = tw.window.inner_size();
@@ -2322,7 +2356,7 @@ impl TerminalWindow {
     }
 
     fn update_hovered_link(&mut self, cfg: &Config, gpu: &mut GpuContext) {
-        if !self.modifiers.control_key() || self.ui.modal.is_open() {
+        if !is_link_modifier(self.modifiers) || self.ui.modal.is_open() {
             self.hovered_link = None;
             return;
         }
@@ -2476,6 +2510,17 @@ fn submit_keyring_password(
         Err(e) => {
             ui.show_toast(format!("Keyring read failed: {e}"));
         }
+    }
+}
+
+fn is_link_modifier(mods: ModifiersState) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        mods.super_key() || mods.control_key()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        mods.control_key()
     }
 }
 
