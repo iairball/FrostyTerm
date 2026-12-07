@@ -80,7 +80,7 @@ jobs:
       matrix:
         include:
           - os: macos-latest
-            asset: frostterm-macos-arm64.tar.gz
+            asset: FrostTerm-macos-arm64.dmg
           - os: ubuntu-latest
             asset: frostterm-linux-x86_64.tar.gz
     runs-on: ${{ matrix.os }}
@@ -103,7 +103,36 @@ jobs:
       - name: Build release binary
         run: cargo build --release
 
-      - name: Package binary
+      - name: Package macOS .dmg
+        if: runner.os == 'macOS'
+        env:
+          VERSION: ${{ needs.bump-version.outputs.version }}
+        run: |
+          mkdir -p dmg_staging/FrostTerm.app/Contents/MacOS
+          cp target/release/frostterm dmg_staging/FrostTerm.app/Contents/MacOS/frostterm
+          chmod +x dmg_staging/FrostTerm.app/Contents/MacOS/frostterm
+          cat << PLIST > dmg_staging/FrostTerm.app/Contents/Info.plist
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleName</key><string>FrostTerm</string>
+            <key>CFBundleDisplayName</key><string>FrostTerm</string>
+            <key>CFBundleIdentifier</key><string>com.iairball.frostterm</string>
+            <key>CFBundleVersion</key><string>${VERSION}</string>
+            <key>CFBundleShortVersionString</key><string>${VERSION}</string>
+            <key>CFBundleExecutable</key><string>frostterm</string>
+            <key>CFBundlePackageType</key><string>APPL</string>
+            <key>NSHighResolutionCapable</key><true/>
+          </dict>
+          </plist>
+          PLIST
+          codesign --force --deep --sign - dmg_staging/FrostTerm.app
+          ln -s /Applications dmg_staging/Applications
+          hdiutil create -volname "FrostTerm" -srcfolder dmg_staging -ov -format UDZO "${{ matrix.asset }}"
+
+      - name: Package Linux .tar.gz
+        if: runner.os == 'Linux'
         run: tar -czf "${{ matrix.asset }}" -C target/release frostterm
 
       - uses: actions/upload-artifact@v4
@@ -125,6 +154,8 @@ jobs:
         with:
           tag_name: ${{ needs.bump-version.outputs.tag }}
           name: FrostTerm ${{ needs.bump-version.outputs.tag }}
-          files: dist/*.tar.gz
+          files: |
+            dist/*.dmg
+            dist/*.tar.gz
           generate_release_notes: true
           fail_on_unmatched_files: true

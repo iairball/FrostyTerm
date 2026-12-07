@@ -16,60 +16,56 @@ A lightweight, GPU-accelerated frosted glass terminal emulator for Linux and mac
 
 ## Linux
 
-### Prerequisites
+### Download Prebuilt Binary
+Download `frostterm-linux-x86_64.tar.gz` from the [Releases](https://github.com/iairball/FrostyTerm/releases) page, then extract and run it:
+```bash
+tar -xzf frostterm-linux-x86_64.tar.gz
+chmod +x frostterm
+./frostterm
+```
+
+### Build from Source
 Install [Rust](https://rustup.rs/) and the required system libraries (Debian / Ubuntu / Zorin OS):
 ```bash
 sudo apt update
 sudo apt install -y build-essential pkg-config libdbus-1-dev libfontconfig1-dev libfreetype6-dev libx11-dev libwayland-dev libxkbcommon-dev libxrandr-dev
-```
-
-### Build & Run
-```bash
-git clone https://github.com/iairball/FrostyTerm.git
+git clone [https://github.com/iairball/FrostyTerm.git](https://github.com/iairball/FrostyTerm.git)
 cd FrostyTerm
 cargo build --release
 ./target/release/frostterm
 ```
 
 ### Install Locally (`~/.local/bin`)
-To build and install `frostterm` into `~/.local/bin/frostterm`:
 ```bash
 ./install.sh
-```
-*(Optional)* To run directly in dev mode:
-```bash
-cargo run --release
 ```
 
 ---
 
 ## macOS
 
-### Prerequisites
-1. Install Xcode Command Line Tools:
+### Install from `.dmg` (Recommended — Apple Silicon)
+1. Download `FrostTerm-macos-arm64.dmg` from the [Releases](https://github.com/iairball/FrostyTerm/releases) page.
+2. Open the `.dmg` and drag **FrostTerm.app** into your **Applications** folder.
+3. Because the app is not Apple-notarized, clear Gatekeeper quarantine once in Terminal before opening:
+   ```bash
+   xattr -cr /Applications/FrostTerm.app
+   ```
+4. Launch **FrostTerm** from Applications or Spotlight.
+
+### Build from Source
+1. Install Xcode Command Line Tools and [Rust](https://rustup.rs/):
    ```bash
    xcode-select --install
+   curl --proto '=https' --tlsv1.2 -sSf [https://sh.rustup.rs](https://sh.rustup.rs) | sh
    ```
-2. Install [Rust](https://rustup.rs/):
+2. Clone, build, and run:
    ```bash
-   curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+   git clone [https://github.com/iairball/FrostyTerm.git](https://github.com/iairball/FrostyTerm.git)
+   cd FrostyTerm
+   cargo build --release
+   ./target/release/frostterm
    ```
-
-### Build & Run from Source
-```bash
-git clone https://github.com/iairball/FrostyTerm.git
-cd FrostyTerm
-cargo build --release
-./target/release/frostterm
-```
-
-### Running a Prebuilt Binary (Unsigned)
-If you downloaded a prebuilt `frostterm` binary instead of compiling from source, clear macOS Gatekeeper quarantine once before launching:
-```bash
-chmod +x ./frostterm
-xattr -d com.apple.quarantine ./frostterm
-./frostterm
-```
 
 ---
 
