@@ -82,13 +82,24 @@ jobs:
             git commit -m "Release ${TAG} [skip ci]"
             git push origin HEAD:main
           fi
-          if ! git ls-remote --exit-code --tags origin "refs/tags/${TAG}" >/dev/null 2>&1; then
+          if git ls-remote --exit-code --tags origin "refs/tags/${TAG}" >/dev/null 2>&1; then
+            if [ "$BUMP" = "none" ]; then
+              REMOTE_TAG_SHA=$(git ls-remote --tags origin "refs/tags/${TAG}^{}" "refs/tags/${TAG}" | tail -n 1 | awk '{print $1}')
+              HEAD_SHA=$(git rev-parse HEAD)
+              if [ "$REMOTE_TAG_SHA" != "$HEAD_SHA" ]; then
+                echo "::error::Tag ${TAG} already exists on origin at ${REMOTE_TAG_SHA}, differing from HEAD (${HEAD_SHA}). Delete the existing tag or pick bump=patch/minor/major."
+                exit 1
+              fi
+              echo "Tag ${TAG} already points to HEAD (${HEAD_SHA}); reusing existing tag."
+            else
+              echo "::error::Tag ${TAG} already exists on origin."
+              exit 1
+            fi
+          else
             if ! git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
               git tag "${TAG}"
             fi
             git push origin "${TAG}"
-          else
-            echo "Tag ${TAG} already exists on origin; reusing existing tag."
           fi
 
   build:

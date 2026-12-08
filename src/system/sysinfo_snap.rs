@@ -5,6 +5,8 @@ use sysinfo::{CpuRefreshKind, MemoryRefreshKind, RefreshKind, System};
 
 #[derive(Debug, Clone)]
 pub struct SysSnapshot {
+    pub os_name: String,
+    pub host_name: String,
     pub cpu_percent: f32,
     pub cpu_brand: String,
     pub cpu_cores: usize,
@@ -14,6 +16,7 @@ pub struct SysSnapshot {
     pub swap_used_gib: f64,
     pub swap_total_gib: f64,
     pub gpu_name: String,
+    pub gpu_adapter_name: String,
     pub gpu_util_percent: Option<f32>,
     pub gpu_vram_used_mib: Option<u64>,
     pub gpu_vram_total_mib: Option<u64>,
@@ -24,6 +27,7 @@ pub struct SysSnapshot {
 pub struct SysMonitor {
     sys: Option<System>,
     gpu_adapter_name: String,
+    last_cpu_refresh: std::time::Instant,
 }
 
 impl SysMonitor {
@@ -40,15 +44,19 @@ impl SysMonitor {
         Self {
             sys,
             gpu_adapter_name,
+            last_cpu_refresh: std::time::Instant::now(),
         }
     }
 
     pub fn snapshot(&mut self) -> SysSnapshot {
         let (cpu_percent, cpu_brand, cpu_cores, ram_used, ram_total, swap_used, swap_total) =
             if let Some(sys) = self.sys.as_mut() {
+                if self.last_cpu_refresh.elapsed() < std::time::Duration::from_millis(120) {
+                    sys.refresh_cpu_usage();
+                    std::thread::sleep(std::time::Duration::from_millis(120));
+                }
                 sys.refresh_cpu_usage();
-                std::thread::sleep(std::time::Duration::from_millis(120));
-                sys.refresh_cpu_usage();
+                self.last_cpu_refresh = std::time::Instant::now();
                 sys.refresh_memory();
 
                 let cpus = sys.cpus();
@@ -86,8 +94,26 @@ impl SysMonitor {
 
         let (gpu_name, gpu_util_percent, gpu_vram_used_mib, gpu_vram_total_mib, gpu_temp_c) =
             read_gpu_stats(&self.gpu_adapter_name);
+        let os_name = System::long_os_version()
+            .ok()
+            .or_else(|| System::name().ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| std::env::consts::OS.to_string());
+        let host_name = System::host_name()
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "localhost".to_string());
+        let gpu_adapter_name = if self.gpu_adapter_name.trim().is_empty() {
+            gpu_name.clone()
+        } else {
+            self.gpu_adapter_name.clone()
+        };
 
         SysSnapshot {
+            os_name,
+            host_name,
             cpu_percent,
             cpu_brand,
             cpu_cores,
@@ -97,6 +123,7 @@ impl SysMonitor {
             swap_used_gib,
             swap_total_gib,
             gpu_name,
+            gpu_adapter_name,
             gpu_util_percent,
             gpu_vram_used_mib,
             gpu_vram_total_mib,

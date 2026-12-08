@@ -5,7 +5,6 @@ use egui::{Color32, CornerRadius, Margin, RichText, Sense, Stroke};
 use std::collections::HashMap;
 
 pub const TAB_BAR_HEIGHT_LOGICAL: f32 = 34.0;
-pub const TOP_DRAG_STRIP_LOGICAL: f32 = 12.0;
 
 pub fn is_tab_bar_visible(cfg: &Config, tab_count: usize) -> bool {
     tab_count > 1 || matches!(cfg.tab_bar_mode, TabBarMode::Always)
@@ -21,10 +20,11 @@ pub fn draw_top_bar(
     actions: &mut Vec<UiAction>,
 ) {
     let pal = UiPalette::from_config(cfg);
-    let [ar, ag, ab] = cfg.accent_color;
     let accent = pal.accent;
 
     if !is_tab_bar_visible(cfg, tabs.len()) {
+        let strip_h = (cfg.inner_padding + cfg.inset_outline_offset + cfg.inset_outline_thickness)
+            .clamp(10.0, 24.0);
         // Invisible top-edge drag strip so the borderless window can be dragged cleanly by its top edge.
         egui::Area::new(egui::Id::unique("top_drag_strip"))
             .fixed_pos(egui::pos2(0.0, 0.0))
@@ -32,33 +32,22 @@ pub fn draw_top_bar(
             .show(ctx, |ui| {
                 let width = ctx.viewport_rect().width();
                 let (rect, resp) = ui.allocate_exact_size(
-                    egui::vec2(width, TOP_DRAG_STRIP_LOGICAL),
+                    egui::vec2(width, strip_h),
                     Sense::click_and_drag(),
                 );
                 if resp.drag_started_by(egui::PointerButton::Primary) {
                     actions.push(UiAction::StartDragWindow);
                 }
+                let mut right_x = rect.right() - 18.0;
                 if is_pinned {
-                    ui.painter().text(
-                        egui::pos2(rect.right() - 20.0, 10.0),
-                        egui::Align2::RIGHT_TOP,
-                        "PIN",
-                        egui::FontId::proportional(10.0),
-                        Color32::from_rgba_unmultiplied(ar, ag, ab, 170),
-                    );
+                    right_x = paint_top_badge(ui, right_x, 8.0, "PIN", &pal) - 6.0;
                 }
                 if cfg.show_command_timer
                     && let Some(tab) = tabs.get(active_tab_idx)
                     && let Some(pane) = panes.get(&tab.active_pane)
                     && let Some(dur) = timer_label(pane)
                 {
-                    ui.painter().text(
-                        egui::pos2(rect.right() - if is_pinned { 54.0 } else { 20.0 }, 10.0),
-                        egui::Align2::RIGHT_TOP,
-                        dur,
-                        egui::FontId::monospace(10.5),
-                        Color32::from_rgba_unmultiplied(ar, ag, ab, 185),
-                    );
+                    paint_top_badge(ui, right_x, 8.0, &dur, &pal);
                 }
             });
         return;
@@ -81,111 +70,136 @@ pub fn draw_top_bar(
             )
             .show_separator_line(false)
             .show(ui, |ui| {
-            let row_resp = ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
+                let row_resp = ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
 
-                for (idx, tab) in tabs.iter().enumerate() {
-                    let is_active = idx == active_tab_idx;
-                    let title = tab.display_title(panes);
-                    let timer_str = if cfg.show_command_timer {
-                        panes.get(&tab.active_pane).and_then(timer_label)
-                    } else {
-                        None
-                    };
-                    let label = if let Some(ts) = timer_str {
-                        format!("{title} · {ts}")
-                    } else {
-                        title
-                    };
+                    for (idx, tab) in tabs.iter().enumerate() {
+                        let is_active = idx == active_tab_idx;
+                        let title = tab.display_title(panes);
+                        let timer_str = if cfg.show_command_timer {
+                            panes.get(&tab.active_pane).and_then(timer_label)
+                        } else {
+                            None
+                        };
+                        let label = if let Some(ts) = timer_str {
+                            format!("{title} · {ts}")
+                        } else {
+                            title
+                        };
 
-                    let fill = if is_active {
-                        pal.selection_bg
-                    } else {
-                        pal.surface_bg
-                    };
-                    let stroke = if is_active {
-                        Stroke::new(1.1, accent)
-                    } else {
-                        Stroke::new(0.8, pal.subtle_border)
-                    };
+                        let fill = if is_active {
+                            pal.selection_bg
+                        } else {
+                            pal.toolbar_bg
+                        };
+                        let stroke = if is_active {
+                            Stroke::new(1.1, pal.border)
+                        } else {
+                            Stroke::new(1.0, pal.subtle_border)
+                        };
 
-                    egui::Frame::NONE
-                        .fill(fill)
-                        .stroke(stroke)
-                        .corner_radius(CornerRadius::same(10))
-                        .inner_margin(Margin::symmetric(10, 4))
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                let btn = ui.add(
-                                    egui::Button::new(
-                                        RichText::new(label)
-                                            .size(12.0)
-                                            .color(if is_active {
-                                                pal.text_primary
-                                            } else {
-                                                pal.text_muted
-                                            }),
-                                    )
-                                    .frame(false),
-                                );
-                                if btn.clicked() {
-                                    actions.push(UiAction::SelectTab(idx));
-                                }
-                                if tabs.len() > 1 {
-                                    let close_btn = ui.add(
+                        egui::Frame::NONE
+                            .fill(fill)
+                            .stroke(stroke)
+                            .corner_radius(CornerRadius::same(9))
+                            .inner_margin(Margin::symmetric(10, 4))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 4.0;
+                                    let btn = ui.add(
                                         egui::Button::new(
-                                            RichText::new("x")
+                                            RichText::new(label)
                                                 .size(12.0)
-                                                .color(pal.text_muted),
+                                                .strong()
+                                                .color(if is_active {
+                                                    pal.text_primary
+                                                } else {
+                                                    pal.text_muted
+                                                }),
                                         )
                                         .frame(false),
                                     );
-                                    if close_btn.clicked() {
-                                        actions.push(UiAction::CloseTab(idx));
+                                    if btn.clicked() {
+                                        actions.push(UiAction::SelectTab(idx));
                                     }
-                                }
+                                    if tabs.len() > 1 {
+                                        let close_btn = ui.add(
+                                            egui::Button::new(
+                                                RichText::new("×")
+                                                    .size(13.0)
+                                                    .strong()
+                                                    .color(if is_active {
+                                                        pal.text_primary
+                                                    } else {
+                                                        pal.text_muted
+                                                    }),
+                                            )
+                                            .frame(false),
+                                        );
+                                        if close_btn.on_hover_text("Close tab").clicked() {
+                                            actions.push(UiAction::CloseTab(idx));
+                                        }
+                                    }
+                                });
                             });
-                        });
-                }
-
-                // New tab `+` pill
-                if ui
-                    .add(
-                        egui::Button::new(RichText::new("+").size(13.0).color(accent))
-                            .fill(pal.surface_bg)
-                            .corner_radius(CornerRadius::same(10)),
-                    )
-                    .on_hover_text("New tab (/newtab)")
-                    .clicked()
-                {
-                    actions.push(UiAction::NewTab);
-                }
-
-                // Remaining space acts as invisible drag handle + optional status badges on the right
-                let avail = ui.available_size();
-                if avail.x > 8.0 {
-                    let (drag_rect, drag_resp) =
-                        ui.allocate_exact_size(egui::vec2(avail.x, 24.0), Sense::click_and_drag());
-                    if drag_resp.drag_started_by(egui::PointerButton::Primary) {
-                        actions.push(UiAction::StartDragWindow);
                     }
-                    if is_pinned {
-                        ui.painter().text(
-                            egui::pos2(drag_rect.right() - 4.0, drag_rect.center().y),
-                            egui::Align2::RIGHT_CENTER,
-                            "PIN",
-                            egui::FontId::proportional(10.5),
-                            accent,
-                        );
+
+                    // New tab `+` pill
+                    if ui
+                        .add(
+                            egui::Button::new(RichText::new("+").size(13.5).strong().color(accent))
+                                .fill(pal.toolbar_bg)
+                                .stroke(Stroke::new(1.0, pal.subtle_border))
+                                .corner_radius(CornerRadius::same(9))
+                                .min_size(egui::vec2(26.0, 24.0)),
+                        )
+                        .on_hover_text("New tab (/newtab)")
+                        .clicked()
+                    {
+                        actions.push(UiAction::NewTab);
                     }
+
+                    // Remaining space acts as invisible drag handle + optional status badge on the right
+                    let avail = ui.available_size();
+                    if avail.x > 8.0 {
+                        let (drag_rect, drag_resp) =
+                            ui.allocate_exact_size(egui::vec2(avail.x, 24.0), Sense::click_and_drag());
+                        if drag_resp.drag_started_by(egui::PointerButton::Primary) {
+                            actions.push(UiAction::StartDragWindow);
+                        }
+                        if is_pinned {
+                            paint_top_badge(
+                                ui,
+                                drag_rect.right() - 2.0,
+                                drag_rect.center().y - 9.0,
+                                "PIN",
+                                &pal,
+                            );
+                        }
+                    }
+                });
+
+                if row_resp.response.drag_started_by(egui::PointerButton::Primary) {
+                    actions.push(UiAction::StartDragWindow);
                 }
             });
-
-            if row_resp.response.drag_started_by(egui::PointerButton::Primary) {
-                actions.push(UiAction::StartDragWindow);
-            }
-        });
     });
+}
+
+fn paint_top_badge(ui: &egui::Ui, right_x: f32, top_y: f32, text: &str, pal: &UiPalette) -> f32 {
+    let font = egui::FontId::monospace(10.5);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(text.to_string(), font, pal.accent);
+    let pad_x = 7.0;
+    let w = galley.size().x + pad_x * 2.0;
+    let h = galley.size().y + 4.0;
+    let rect = egui::Rect::from_min_size(egui::pos2(right_x - w, top_y), egui::vec2(w, h));
+    ui.painter()
+        .rect(rect, CornerRadius::same(7), pal.selection_bg, Stroke::new(1.0, pal.border), egui::StrokeKind::Inside);
+    ui.painter()
+        .galley(egui::pos2(rect.left() + pad_x, rect.top() + 2.0), galley, pal.accent);
+    rect.left()
 }
 
 fn timer_label(pane: &Pane) -> Option<String> {

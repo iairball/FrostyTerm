@@ -5,7 +5,31 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 #[cfg(target_os = "macos")]
 use std::process::Command;
+use std::sync::Mutex;
 use std::sync::mpsc::Sender;
+use std::time::{Duration, Instant};
+
+const PROC_CACHE_TTL: Duration = Duration::from_millis(500);
+
+#[derive(Default)]
+struct PtyProcCache {
+    cmdline: Option<(Option<u32>, Instant, Option<String>)>,
+    cwd: Option<(Option<u32>, Instant, Option<PathBuf>)>,
+}
+
+fn cache_entry_valid<T: Clone>(
+    slot: &Option<(Option<u32>, Instant, Option<T>)>,
+    fg_pgid: Option<u32>,
+    now: Instant,
+    ttl: Duration,
+) -> Option<Option<T>> {
+    let (cached_pgid, ts, val) = slot.as_ref()?;
+    if *cached_pgid == fg_pgid && now.saturating_duration_since(*ts) < ttl {
+        Some(val.clone())
+    } else {
+        None
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShellKind {
@@ -40,6 +64,7 @@ pub struct PtyHandle {
     pub shell_pid: Option<u32>,
     shell_name: String,
     child: Option<Box<dyn portable_pty::Child + Send + Sync>>,
+    proc_cache: Mutex<PtyProcCache>,
 }
 
 impl Drop for PtyHandle {
@@ -154,14 +179,19 @@ impl PtyHandle {
             shell_pid,
             shell_name,
             child: Some(child),
+            proc_cache: Mutex::new(PtyProcCache::default()),
         })
     }
 
-    pub fn shell_kind(&self) -> ShellKind {
+    /// Returns the short executable name of the active shell (e.g. `"bash"`, `"zsh"`).
+    pub fn shell_label(&self) -> String {
         if let Some(pid) = self.shell_pid {
             #[cfg(target_os = "linux")]
             if let Ok(comm) = fs::read_to_string(format!("/proc/{pid}/comm")) {
-                return ShellKind::from_name(&comm);
+                let name = comm.trim().trim_start_matches('-');
+                if !name.is_empty() {
+                    return name.to_string();
+                }
             }
             #[cfg(target_os = "macos")]
             if let Ok(out) = Command::new("ps")
@@ -170,12 +200,22 @@ impl PtyHandle {
                 && out.status.success()
             {
                 let comm = String::from_utf8_lossy(&out.stdout);
-                if !comm.trim().is_empty() {
-                    return ShellKind::from_name(&comm);
+                if let Some(base) = Path::new(comm.trim())
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                {
+                    let clean = base.trim_start_matches('-');
+                    if !clean.is_empty() {
+                        return clean.to_string();
+                    }
                 }
             }
         }
-        ShellKind::from_name(&self.shell_name)
+        self.shell_name.trim_start_matches('-').to_string()
+    }
+
+    pub fn shell_kind(&self) -> ShellKind {
+        ShellKind::from_name(&self.shell_label())
     }
 
     pub fn shell_rc_reload(&self) -> Option<(&'static [u8], &'static str)> {
@@ -229,35 +269,65 @@ impl PtyHandle {
     }
 
     pub fn foreground_cmdline(&self) -> Option<String> {
-        let pid = self.foreground_pgid().or(self.shell_pid)?;
-        read_proc_cmdline(pid)
+        let fg_pgid = self.foreground_pgid();
+        let now = Instant::now();
+        if let Ok(guard) = self.proc_cache.lock()
+            && let Some(hit) = cache_entry_valid(&guard.cmdline, fg_pgid, now, PROC_CACHE_TTL)
+        {
+            return hit;
+        }
+        let pid = fg_pgid.or(self.shell_pid)?;
+        let res = read_proc_cmdline(pid);
+        if let Ok(mut guard) = self.proc_cache.lock() {
+            guard.cmdline = Some((fg_pgid, Instant::now(), res.clone()));
+        }
+        res
+    }
+
+    /// Returns true when the active foreground process (other than the login shell) is `ssh`.
+    pub fn is_foreground_ssh(&self) -> bool {
+        self.is_foreground_busy()
+            && self
+                .foreground_cmdline()
+                .as_deref()
+                .is_some_and(is_ssh_cmdline)
     }
 
     pub fn current_cwd(&self) -> Option<PathBuf> {
-        #[cfg(target_os = "linux")]
+        let fg_pgid = self.foreground_pgid();
+        let now = Instant::now();
+        if let Ok(guard) = self.proc_cache.lock()
+            && let Some(hit) = cache_entry_valid(&guard.cwd, fg_pgid, now, PROC_CACHE_TTL)
         {
-            if let Some(fg) = self.foreground_pgid()
-                && let Ok(p) = fs::read_link(format!("/proc/{fg}/cwd"))
+            return hit;
+        }
+
+        let res = {
+            #[cfg(target_os = "linux")]
             {
-                return Some(p);
+                fg_pgid
+                    .and_then(|fg| fs::read_link(format!("/proc/{fg}/cwd")).ok())
+                    .or_else(|| {
+                        self.shell_pid
+                            .and_then(|sh| fs::read_link(format!("/proc/{sh}/cwd")).ok())
+                    })
             }
-            let sh = self.shell_pid?;
-            fs::read_link(format!("/proc/{sh}/cwd")).ok()
-        }
-        #[cfg(target_os = "macos")]
-        {
-            if let Some(fg) = self.foreground_pgid()
-                && let Some(p) = read_macos_cwd(fg)
+            #[cfg(target_os = "macos")]
             {
-                return Some(p);
+                fg_pgid
+                    .and_then(read_macos_cwd)
+                    .or_else(|| self.shell_pid.and_then(read_macos_cwd))
             }
-            let sh = self.shell_pid?;
-            read_macos_cwd(sh)
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+            {
+                None
+            }
+        };
+
+        if let Ok(mut guard) = self.proc_cache.lock() {
+            guard.cwd = Some((fg_pgid, Instant::now(), res.clone()));
         }
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-        {
-            None
-        }
+        res
     }
 }
 
@@ -318,6 +388,16 @@ fn read_proc_cmdline(_pid: u32) -> Option<String> {
     None
 }
 
+fn is_ssh_cmdline(cmdline: &str) -> bool {
+    let Some(first_token) = cmdline.split_whitespace().next() else {
+        return false;
+    };
+    std::path::Path::new(first_token)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|name| name.eq_ignore_ascii_case("ssh"))
+}
+
 #[cfg(test)]
 mod pty_tests {
     use super::*;
@@ -354,5 +434,44 @@ mod pty_tests {
             }
         }
         assert!(reaped, "PTY child pid {pid} was not reaped after Drop");
+    }
+
+    #[test]
+    fn is_ssh_cmdline_matches_only_ssh_executable() {
+        assert!(is_ssh_cmdline("ssh user@host"));
+        assert!(is_ssh_cmdline("/usr/bin/ssh -p 2222 user@example.com"));
+        assert!(is_ssh_cmdline("/opt/homebrew/bin/ssh prod-box"));
+        assert!(is_ssh_cmdline("  ssh"));
+
+        assert!(!is_ssh_cmdline(""));
+        assert!(!is_ssh_cmdline("   "));
+        assert!(!is_ssh_cmdline("vim /etc/ssh/sshd_config"));
+        assert!(!is_ssh_cmdline("sshd -D"));
+        assert!(!is_ssh_cmdline("sshfs user@host:/ /mnt/remote"));
+        assert!(!is_ssh_cmdline("ssh-agent -s"));
+        assert!(!is_ssh_cmdline("bash -l"));
+    }
+
+    #[test]
+    fn proc_cache_hits_within_ttl_and_invalidates_on_pgid_change() {
+        let ttl = Duration::from_millis(500);
+        let t0 = Instant::now();
+        let slot = Some((Some(100), t0, Some(PathBuf::from("/tmp/a"))));
+
+        // Within TTL and same pgid -> cache hit
+        assert_eq!(
+            cache_entry_valid(&slot, Some(100), t0 + Duration::from_millis(100), ttl),
+            Some(Some(PathBuf::from("/tmp/a")))
+        );
+        // Different pgid -> immediate invalidation
+        assert_eq!(
+            cache_entry_valid(&slot, Some(200), t0 + Duration::from_millis(50), ttl),
+            None
+        );
+        // Expired TTL -> invalidated
+        assert_eq!(
+            cache_entry_valid(&slot, Some(100), t0 + Duration::from_millis(600), ttl),
+            None
+        );
     }
 }

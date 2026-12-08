@@ -11,7 +11,7 @@ use crate::system::keyring::SshCatalog;
 use crate::system::x11_wayland::DisplayServer;
 use crate::terminal::{BookmarkStore, HistoryStore, Pane, PaneId, Tab, TabId};
 use config_modal::ConfigModalState;
-use egui::{Color32, CornerRadius, Margin, Shadow, Stroke, Visuals};
+use egui::{Align2, Color32, CornerRadius, Margin, RichText, Shadow, Stroke, Visuals};
 use overlays::{BookmarkModalState, ExportModalState, HistoryModalState, ResizeModalState};
 use python_pad::PythonPadState;
 use setup_wizard::SetupWizardState;
@@ -51,6 +51,7 @@ pub enum UiAction {
     },
     StartDragWindow,
     CloseModal,
+    RenameActiveTab(String),
     ShowToast(String),
 }
 
@@ -88,11 +89,17 @@ pub struct UiPalette {
     pub text_subtle: Color32,
     pub card_bg: Color32,
     pub pill_bg: Color32,
-    pub surface_bg: Color32,
+    pub recessed_bg: Color32,
+    pub toolbar_bg: Color32,
+    pub input_bg: Color32,
     pub border: Color32,
     pub subtle_border: Color32,
     pub selection_bg: Color32,
+    pub primary_fill: Color32,
+    pub primary_text: Color32,
     pub warning: Color32,
+    pub danger: Color32,
+    pub scrim_bg: Color32,
 }
 
 impl UiPalette {
@@ -118,6 +125,12 @@ impl UiPalette {
             } else {
                 Color32::from_rgb(28, 40, 48)
             };
+            let surface_bg = Color32::from_rgba_unmultiplied(
+                br.saturating_sub(14),
+                bg.saturating_sub(14),
+                bb.saturating_sub(16),
+                215,
+            );
             Self {
                 is_light: true,
                 accent,
@@ -136,11 +149,18 @@ impl UiPalette {
                     bb.saturating_sub(8),
                     238,
                 ),
-                surface_bg: Color32::from_rgba_unmultiplied(
-                    br.saturating_sub(14),
-                    bg.saturating_sub(14),
-                    bb.saturating_sub(16),
-                    215,
+                recessed_bg: Color32::from_rgba_unmultiplied(
+                    br.saturating_sub(10),
+                    bg.saturating_sub(10),
+                    bb.saturating_sub(12),
+                    236,
+                ),
+                toolbar_bg: surface_bg,
+                input_bg: Color32::from_rgba_unmultiplied(
+                    br.saturating_sub(4),
+                    bg.saturating_sub(4),
+                    bb.saturating_sub(6),
+                    248,
                 ),
                 border: Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 165),
                 subtle_border: Color32::from_rgba_unmultiplied(0, 0, 0, 34),
@@ -150,7 +170,16 @@ impl UiPalette {
                     accent.b(),
                     44,
                 ),
+                primary_fill: Color32::from_rgba_unmultiplied(
+                    accent.r(),
+                    accent.g(),
+                    accent.b(),
+                    58,
+                ),
+                primary_text: text_primary,
                 warning: Color32::from_rgb(181, 105, 0),
+                danger: Color32::from_rgb(198, 56, 66),
+                scrim_bg: Color32::from_rgba_unmultiplied(15, 23, 42, 42),
             }
         } else {
             Self {
@@ -171,19 +200,446 @@ impl UiPalette {
                     bb.saturating_add(16),
                     232,
                 ),
-                surface_bg: Color32::from_rgba_unmultiplied(
+                recessed_bg: Color32::from_rgba_unmultiplied(
                     br.saturating_add(14),
                     bg.saturating_add(16),
                     bb.saturating_add(22),
-                    130,
+                    216,
+                ),
+                toolbar_bg: Color32::from_rgba_unmultiplied(
+                    br.saturating_add(18),
+                    bg.saturating_add(20),
+                    bb.saturating_add(26),
+                    195,
+                ),
+                input_bg: Color32::from_rgba_unmultiplied(
+                    br.saturating_add(6),
+                    bg.saturating_add(8),
+                    bb.saturating_add(12),
+                    236,
                 ),
                 border: Color32::from_rgba_unmultiplied(ar, ag, ab, 150),
                 subtle_border: Color32::from_rgba_unmultiplied(255, 255, 255, 28),
                 selection_bg: Color32::from_rgba_unmultiplied(ar, ag, ab, 58),
+                primary_fill: Color32::from_rgba_unmultiplied(
+                    accent.r(),
+                    accent.g(),
+                    accent.b(),
+                    78,
+                ),
+                primary_text: Color32::WHITE,
                 warning: Color32::from_rgb(255, 185, 100),
+                danger: Color32::from_rgb(245, 118, 130),
+                scrim_bg: Color32::from_rgba_unmultiplied(4, 7, 14, 96),
             }
         }
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum BadgeTone {
+    Accent,
+    Warning,
+    Muted,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ActionTone {
+    Neutral,
+    AccentOutline,
+    Primary,
+    Danger,
+}
+
+/// Renders the soft rounded backdrop scrim behind open modals while preserving the window's
+/// outer corner cutout.
+pub fn draw_modal_scrim(ctx: &egui::Context, cfg: &Config, window_border_radius: f32) {
+    let pal = UiPalette::from_config(cfg);
+    let screen = ctx.viewport_rect();
+    let cr = CornerRadius::same(window_border_radius.round().clamp(0.0, 255.0) as u8);
+    egui::Area::new(egui::Id::unique("frosty_modal_scrim"))
+        .fixed_pos(screen.min)
+        .order(egui::Order::Background)
+        .interactable(false)
+        .show(ctx, |ui| {
+            ui.set_min_size(screen.size());
+            ui.painter().rect_filled(screen, cr, pal.scrim_bg);
+        });
+}
+
+/// Centered frosted modal window shell shared across all FrostyTerm menus and overlays.
+pub fn modal_shell(
+    ctx: &egui::Context,
+    frame: egui::Frame,
+    title_id: &str,
+    preferred_size: [f32; 2],
+    add_contents: impl FnOnce(&mut egui::Ui),
+) {
+    let screen = ctx.viewport_rect();
+    let max_w = (screen.width() - 24.0).max(320.0);
+    let max_h = (screen.height() - 24.0).max(220.0);
+    let clamped_w = preferred_size[0].min(max_w);
+    let clamped_h = preferred_size[1].min(max_h);
+
+    egui::Window::new(title_id)
+        .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+        .fixed_size([clamped_w, clamped_h])
+        .collapsible(false)
+        .resizable(false)
+        .title_bar(false)
+        .frame(frame)
+        .show(ctx, add_contents);
+}
+
+/// Small monospace pill badge used on modal header titles and toolbar highlights.
+pub fn accent_tag(ui: &mut egui::Ui, pal: &UiPalette, tag: &str) {
+    egui::Frame::NONE
+        .fill(pal.selection_bg)
+        .stroke(Stroke::new(1.0, pal.border))
+        .corner_radius(CornerRadius::same(7))
+        .inner_margin(Margin::symmetric(8, 3))
+        .show(ui, |ui| {
+            ui.label(
+                RichText::new(tag)
+                    .monospace()
+                    .size(11.5)
+                    .strong()
+                    .color(pal.accent),
+            );
+        });
+}
+
+/// Status pill badge with semantic fill and stroke colors.
+pub fn status_pill(ui: &mut egui::Ui, pal: &UiPalette, label: &str, tone: BadgeTone) {
+    let (col, fill, stroke) = match tone {
+        BadgeTone::Accent => (pal.accent, pal.selection_bg, Stroke::new(1.0, pal.border)),
+        BadgeTone::Warning => (
+            pal.warning,
+            Color32::from_rgba_unmultiplied(
+                pal.warning.r(),
+                pal.warning.g(),
+                pal.warning.b(),
+                if pal.is_light { 34 } else { 42 },
+            ),
+            Stroke::new(
+                1.0,
+                Color32::from_rgba_unmultiplied(pal.warning.r(), pal.warning.g(), pal.warning.b(), 160),
+            ),
+        ),
+        BadgeTone::Muted => (pal.text_muted, pal.pill_bg, Stroke::new(1.0, pal.subtle_border)),
+    };
+    egui::Frame::NONE
+        .fill(fill)
+        .stroke(stroke)
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(Margin::symmetric(9, 3))
+        .show(ui, |ui| {
+            ui.label(RichText::new(label).size(11.5).strong().color(col));
+        });
+}
+
+/// Split modal header bar: left badge + title, optional custom right badges, and crisp `×` close
+/// button. Returns `true` when the close button is clicked.
+pub fn modal_header_with_right(
+    ui: &mut egui::Ui,
+    pal: &UiPalette,
+    badge: &str,
+    title: &str,
+    add_right_badges: impl FnOnce(&mut egui::Ui),
+) -> bool {
+    let mut close_clicked = false;
+    ui.horizontal(|ui| {
+        accent_tag(ui, pal, badge);
+        ui.add_space(2.0);
+        ui.label(
+            RichText::new(title)
+                .size(16.5)
+                .strong()
+                .color(pal.text_primary),
+        );
+
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let close_btn = egui::Button::new(
+                RichText::new("×")
+                    .size(16.0)
+                    .strong()
+                    .color(pal.text_primary),
+            )
+            .fill(pal.pill_bg)
+            .stroke(Stroke::new(1.0, pal.subtle_border))
+            .corner_radius(CornerRadius::same(8))
+            .min_size(egui::vec2(28.0, 26.0));
+            if ui.add(close_btn).on_hover_text("Close [Esc]").clicked() {
+                close_clicked = true;
+            }
+            ui.add_space(4.0);
+            add_right_badges(ui);
+        });
+    });
+    ui.add_space(8.0);
+    close_clicked
+}
+
+/// Split modal header bar with optional single status pill before the close button.
+pub fn modal_header(
+    ui: &mut egui::Ui,
+    pal: &UiPalette,
+    badge: &str,
+    title: &str,
+    status: Option<(&str, BadgeTone)>,
+) -> bool {
+    modal_header_with_right(ui, pal, badge, title, |ui| {
+        if let Some((label, tone)) = status {
+            status_pill(ui, pal, label, tone);
+        }
+    })
+}
+
+/// Recessed frosted card container matching `/python`'s code well.
+pub fn recessed_card(
+    ui: &mut egui::Ui,
+    pal: &UiPalette,
+    focused: bool,
+    add_contents: impl FnOnce(&mut egui::Ui),
+) {
+    let stroke = if focused {
+        Stroke::new(1.3, pal.accent)
+    } else {
+        Stroke::new(1.0, pal.subtle_border)
+    };
+    egui::Frame::NONE
+        .fill(pal.recessed_bg)
+        .stroke(stroke)
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(Margin::same(10))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            add_contents(ui);
+        });
+}
+
+/// Recessed card with a bold section title and optional subtitle.
+pub fn section_card(
+    ui: &mut egui::Ui,
+    pal: &UiPalette,
+    title: &str,
+    subtitle: Option<&str>,
+    add_contents: impl FnOnce(&mut egui::Ui),
+) {
+    recessed_card(ui, pal, false, |ui| {
+        ui.label(RichText::new(title).size(13.0).strong().color(pal.text_primary));
+        if let Some(sub) = subtitle {
+            ui.label(RichText::new(sub).size(11.5).color(pal.text_muted));
+        }
+        ui.add_space(6.0);
+        add_contents(ui);
+    });
+}
+
+/// Elevated toolbar container matching `/python`'s file path strip.
+pub fn toolbar_card(
+    ui: &mut egui::Ui,
+    pal: &UiPalette,
+    add_contents: impl FnOnce(&mut egui::Ui),
+) {
+    egui::Frame::NONE
+        .fill(pal.toolbar_bg)
+        .stroke(Stroke::new(1.0, pal.subtle_border))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(Margin::symmetric(10, 6))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            add_contents(ui);
+        });
+}
+
+/// Rounded single-line text input with a live accent focus ring.
+#[allow(clippy::too_many_arguments)]
+pub fn styled_text_input(
+    ui: &mut egui::Ui,
+    pal: &UiPalette,
+    id: egui::Id,
+    buf: &mut String,
+    hint: &str,
+    desired_width: f32,
+    monospace: bool,
+    password: bool,
+) -> egui::Response {
+    let focused = ui.ctx().memory(|m| m.has_focus(id));
+    let stroke = if focused {
+        Stroke::new(1.3, pal.accent)
+    } else {
+        Stroke::new(1.0, pal.subtle_border)
+    };
+    let inner_w = if desired_width.is_infinite() {
+        (ui.available_width() - 18.0).max(80.0)
+    } else {
+        desired_width
+    };
+    let frame_resp = egui::Frame::NONE
+        .fill(pal.input_bg)
+        .stroke(stroke)
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::symmetric(8, 5))
+        .show(ui, |ui| {
+            let mut te = egui::TextEdit::singleline(buf)
+                .id(id)
+                .frame(egui::Frame::NONE)
+                .hint_text(hint)
+                .password(password)
+                .desired_width(inner_w);
+            if monospace {
+                te = te.font(egui::FontId::monospace(12.5));
+            }
+            ui.add(te)
+        });
+    frame_resp.inner
+}
+
+/// Pill-style tab selector button used in `/config` and segmented selectors.
+pub fn pill_tab(ui: &mut egui::Ui, pal: &UiPalette, selected: bool, label: &str) -> egui::Response {
+    let (fill, stroke, text_col) = if selected {
+        (pal.selection_bg, Stroke::new(1.1, pal.border), pal.text_primary)
+    } else {
+        (Color32::TRANSPARENT, Stroke::new(1.0, Color32::TRANSPARENT), pal.text_muted)
+    };
+    let mut text = RichText::new(label).size(12.5).color(text_col);
+    if selected {
+        text = text.strong();
+    }
+    ui.add(
+        egui::Button::new(text)
+            .fill(fill)
+            .stroke(stroke)
+            .corner_radius(CornerRadius::same(8))
+            .min_size(egui::vec2(0.0, 26.0)),
+    )
+}
+
+/// Styled button supporting an optional monospace keycap prefix and semantic tone.
+pub fn action_button(
+    ui: &mut egui::Ui,
+    keycap: Option<&str>,
+    label: &str,
+    tone: ActionTone,
+    pal: &UiPalette,
+) -> egui::Response {
+    let accent = pal.accent;
+    let (fill, stroke, key_col, text_col) = match tone {
+        ActionTone::Neutral => (
+            pal.pill_bg,
+            Stroke::new(1.0, pal.subtle_border),
+            pal.text_muted,
+            pal.text_primary,
+        ),
+        ActionTone::AccentOutline => (
+            pal.selection_bg,
+            Stroke::new(1.0, pal.border),
+            accent,
+            pal.text_primary,
+        ),
+        ActionTone::Primary => (
+            pal.primary_fill,
+            Stroke::new(1.2, accent),
+            pal.primary_text,
+            pal.primary_text,
+        ),
+        ActionTone::Danger => (
+            Color32::from_rgba_unmultiplied(
+                pal.danger.r(),
+                pal.danger.g(),
+                pal.danger.b(),
+                if pal.is_light { 24 } else { 32 },
+            ),
+            Stroke::new(
+                1.0,
+                Color32::from_rgba_unmultiplied(pal.danger.r(), pal.danger.g(), pal.danger.b(), 140),
+            ),
+            pal.danger,
+            pal.danger,
+        ),
+    };
+
+    let mut job = egui::text::LayoutJob::default();
+    if let Some(kc) = keycap {
+        job.append(
+            kc,
+            0.0,
+            egui::TextFormat {
+                font_id: egui::FontId::monospace(11.5),
+                color: key_col,
+                ..Default::default()
+            },
+        );
+        job.append("  ", 0.0, egui::TextFormat::default());
+    }
+    job.append(
+        label,
+        0.0,
+        egui::TextFormat {
+            font_id: egui::FontId::proportional(12.5),
+            color: text_col,
+            ..Default::default()
+        },
+    );
+
+    let btn = egui::Button::new(job)
+        .fill(fill)
+        .stroke(stroke)
+        .corner_radius(CornerRadius::same(8))
+        .min_size(egui::vec2(0.0, 28.0));
+    ui.add(btn)
+}
+
+/// Keycap shortcut action button for modal footers (e.g. `^O Save`, `Esc Close`).
+pub fn keycap_button(
+    ui: &mut egui::Ui,
+    keycap: &str,
+    label: &str,
+    tone: ActionTone,
+    pal: &UiPalette,
+) -> egui::Response {
+    action_button(ui, Some(keycap), label, tone, pal)
+}
+
+/// Standard pill action button without a keycap prefix.
+pub fn pill_button(
+    ui: &mut egui::Ui,
+    label: &str,
+    tone: ActionTone,
+    pal: &UiPalette,
+) -> egui::Response {
+    action_button(ui, None, label, tone, pal)
+}
+
+/// Unified modal footer bar with divider, left-aligned contextual stats/status, and
+/// right-aligned action buttons.
+pub fn modal_footer(
+    ui: &mut egui::Ui,
+    pal: &UiPalette,
+    left_info: Option<&str>,
+    status_msg: Option<&str>,
+    add_buttons: impl FnOnce(&mut egui::Ui),
+) {
+    ui.add_space(6.0);
+    ui.separator();
+    ui.add_space(6.0);
+    ui.horizontal(|ui| {
+        ui.vertical(|ui| {
+            if let Some(info) = left_info {
+                ui.label(
+                    RichText::new(info)
+                        .monospace()
+                        .size(11.5)
+                        .color(pal.text_muted),
+                );
+            }
+            if let Some(msg) = status_msg {
+                ui.label(RichText::new(msg).size(11.5).color(pal.accent));
+            }
+        });
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), add_buttons);
+    });
 }
 
 pub struct UiState {
@@ -216,7 +672,7 @@ impl UiState {
         let pal = UiPalette::from_config(cfg);
         egui::Frame::NONE
             .fill(pal.card_bg)
-            .stroke(Stroke::new(1.2, pal.border))
+            .stroke(Stroke::new(1.1, pal.border))
             .corner_radius(CornerRadius::same(16))
             .inner_margin(Margin::same(18))
             .shadow(Shadow::NONE)
@@ -227,7 +683,7 @@ impl UiState {
         egui::Frame::NONE
             .fill(pal.pill_bg)
             .stroke(Stroke::new(1.0, pal.border))
-            .corner_radius(CornerRadius::same(12))
+            .corner_radius(CornerRadius::same(11))
             .inner_margin(Margin::symmetric(12, 8))
             .shadow(Shadow::NONE)
     }
@@ -243,6 +699,7 @@ impl UiState {
         panes: &HashMap<PaneId, Pane>,
         active_pane_id: PaneId,
         is_pinned: bool,
+        window_border_radius: f32,
         cursor_pos_logical: (f32, f32),
         ssh_catalog: &mut SshCatalog,
         bookmarks: &mut BookmarkStore,
@@ -273,6 +730,11 @@ impl UiState {
             is_pinned,
             &mut actions,
         );
+
+        // Backdrop scrim behind centered modals
+        if self.modal.is_open() {
+            draw_modal_scrim(ctx, cfg, window_border_radius);
+        }
 
         // 2) Active modal window
         match &mut self.modal {
@@ -475,6 +937,12 @@ pub fn apply_frosted_egui_style(ctx: &egui::Context, cfg: &Config) {
     visuals.widgets.hovered.fg_stroke = Stroke::new(1.2, fg_col);
     visuals.widgets.hovered.corner_radius = CornerRadius::same(8);
 
+    visuals.widgets.open.bg_fill = hover_bg;
+    visuals.widgets.open.weak_bg_fill = hover_bg;
+    visuals.widgets.open.bg_stroke = Stroke::new(1.0, accent);
+    visuals.widgets.open.fg_stroke = Stroke::new(1.2, fg_col);
+    visuals.widgets.open.corner_radius = CornerRadius::same(8);
+
     visuals.widgets.active.bg_fill = active_fill;
     visuals.widgets.active.weak_bg_fill = active_fill;
     visuals.widgets.active.bg_stroke = active_stroke;
@@ -487,6 +955,13 @@ pub fn apply_frosted_egui_style(ctx: &egui::Context, cfg: &Config) {
     ctx.set_style_of(egui::Theme::Dark, style.clone());
     ctx.set_style_of(egui::Theme::Light, style);
     ctx.set_theme(target_theme);
+    ctx.options_mut(|opts| {
+        opts.tessellation_options.feathering = true;
+        opts.tessellation_options.feathering_size_in_pixels = 1.0;
+        opts.tessellation_options.prerasterized_discs = false;
+        opts.tessellation_options.bezier_tolerance = 0.05;
+        opts.tessellation_options.round_text_to_pixels = true;
+    });
 }
 
 pub fn install_ui_fonts(ctx: &egui::Context) {

@@ -6,7 +6,9 @@ cd "$SCRIPT_DIR"
 
 cargo build --release
 mkdir -p "$HOME/.local/bin"
-cp "$SCRIPT_DIR/target/release/frostyterm" "$HOME/.local/bin/frostyterm"
-chmod +x "$HOME/.local/bin/frostyterm"
+tmp_bin="$(mktemp "$HOME/.local/bin/.frostyterm.XXXXXX")"
+trap 'rm -f "$tmp_bin"' EXIT
+install -m 0755 "$SCRIPT_DIR/target/release/frostyterm" "$tmp_bin"
+mv -f "$tmp_bin" "$HOME/.local/bin/frostyterm"
 
 echo "Installed FrostyTerm to $HOME/.local/bin/frostyterm"

@@ -1,4 +1,6 @@
+pub mod frosty_fetch;
 pub mod keyring;
+pub mod macos_glass;
 pub mod sysinfo_snap;
 pub mod x11_wayland;
 
@@ -113,31 +115,49 @@ pub fn set_as_default_terminal() -> DefaultTerminalResult {
     let exe_path = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("frostyterm"));
     let exe_str = exe_path.to_string_lossy().to_string();
 
-    // 1) Write ~/.local/share/applications/frostyterm.desktop
+    // 1) Write ~/.local/share/applications/frostyterm.desktop & remove legacy frostterm.desktop
     let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
     let apps_dir = PathBuf::from(&home).join(".local/share/applications");
     let desktop_path = apps_dir.join("frostyterm.desktop");
+    let legacy_desktop = apps_dir.join("frostterm.desktop");
+    if legacy_desktop.exists() {
+        let _ = fs::remove_file(&legacy_desktop);
+    }
+    let exec_field = if exe_str.contains(' ') {
+        format!("\"{exe_str}\"")
+    } else {
+        exe_str.clone()
+    };
     let desktop_contents = format!(
         "[Desktop Entry]\n\
          Name=FrostyTerm\n\
          Comment=Lightweight GPU-accelerated frosted terminal\n\
-         Exec=\"{exe_str}\"\n\
+         Exec={exec_field}\n\
          Terminal=false\n\
          Type=Application\n\
          Icon=utilities-terminal\n\
          Categories=System;TerminalEmulator;\n\
          StartupNotify=true\n\
-         Keywords=shell;prompt;command;terminal;\n"
+         Keywords=shell;prompt;command;terminal;\n\
+         X-TerminalArgExec=-e\n\
+         X-TerminalArgDir=--working-directory=\n"
     );
     match fs::create_dir_all(&apps_dir).and_then(|_| fs::write(&desktop_path, desktop_contents)) {
-        Ok(()) => details.push(format!("Installed desktop entry: {}", desktop_path.display())),
+        Ok(()) => {
+            let _ = Command::new("update-desktop-database")
+                .arg(&apps_dir)
+                .status();
+            details.push(format!("Installed desktop entry: {}", desktop_path.display()));
+        }
         Err(e) => {
             ok = false;
             details.push(format!("Desktop entry error: {e}"));
         }
     }
 
-    // 2) GNOME gsettings default terminal + Ctrl+Alt+T keybinding
+    update_xdg_terminal_lists(&home);
+
+    // 2) GNOME gsettings default terminal + Launch Terminal Ctrl+Alt+T keybinding
     let g1 = Command::new("gsettings")
         .args([
             "set",
@@ -160,11 +180,10 @@ pub fn set_as_default_terminal() -> DefaultTerminalResult {
         details.push("Note: gsettings default terminal schema not updated (non-GNOME or unavailable).".to_string());
     }
 
-    // Configure Ctrl+Alt+T custom keybinding in GNOME media-keys
-    if bind_gnome_ctrl_alt_t(&exe_str) {
-        details.push("Bound Ctrl+Alt+T in GNOME shortcut settings.".to_string());
+    if bind_gnome_launch_terminal_shortcut() {
+        details.push("Bound Launch Terminal (Ctrl+Alt+T) in GNOME shortcut settings.".to_string());
     } else {
-        details.push("Note: Could not set GNOME Ctrl+Alt+T custom keybinding automatically.".to_string());
+        details.push("Note: Could not set GNOME Launch Terminal Ctrl+Alt+T shortcut automatically.".to_string());
     }
 
     // 3) update-alternatives (requires root for /usr/bin/x-terminal-emulator -> use pkexec)
@@ -194,66 +213,80 @@ pub fn set_as_default_terminal() -> DefaultTerminalResult {
 }
 
 #[cfg(target_os = "linux")]
-fn bind_gnome_ctrl_alt_t(exe_str: &str) -> bool {
-    let schema = "org.gnome.settings-daemon.plugins.media-keys";
-    let custom_path = "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/frostyterm/";
-    let custom_schema =
-        format!("org.gnome.settings-daemon.plugins.media-keys.custom-keybinding:{custom_path}");
+fn update_xdg_terminal_lists(home: &str) {
+    let config_dir = PathBuf::from(home).join(".config");
+    let _ = fs::create_dir_all(&config_dir);
+    let mut targets = vec![config_dir.join("xdg-terminals.list")];
+    if let Ok(entries) = fs::read_dir(&config_dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.ends_with("-xdg-terminals.list"))
+            {
+                targets.push(p);
+            }
+        }
+    }
+    for path in targets {
+        let existing = fs::read_to_string(&path).unwrap_or_default();
+        let mut lines: Vec<String> = vec!["frostyterm.desktop".to_string()];
+        for l in existing.lines() {
+            let t = l.trim();
+            if !t.is_empty() && t != "frostyterm.desktop" && t != "frostterm.desktop" {
+                lines.push(t.to_string());
+            }
+        }
+        let mut out = lines.join("\n");
+        out.push('\n');
+        let _ = fs::write(path, out);
+    }
+}
 
-    let Ok(out) = Command::new("gsettings")
+#[cfg(target_os = "linux")]
+fn bind_gnome_launch_terminal_shortcut() -> bool {
+    let schema = "org.gnome.settings-daemon.plugins.media-keys";
+
+    // Ensure built-in "Launch terminal" shortcut is bound to Ctrl+Alt+T (uses default-applications.terminal).
+    let ok_term = Command::new("gsettings")
+        .args(["set", schema, "terminal", "['<Control><Alt>t']"])
+        .status()
+        .is_ok_and(|s| s.success());
+
+    // Remove any conflicting custom Ctrl+Alt+T keybinding created for legacy frostterm/frostyterm.
+    if let Ok(out) = Command::new("gsettings")
         .args(["get", schema, "custom-keybindings"])
         .output()
-    else {
-        return false;
-    };
-    if !out.status.success() {
-        return false;
-    }
-
-    let existing = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    let new_list = if existing == "@as []" || existing == "[]" || existing.is_empty() {
-        format!("['{custom_path}']")
-    } else if existing.contains(custom_path) {
-        existing
-    } else if existing.ends_with(']') {
-        let prefix = existing.trim_end_matches(']').trim();
-        format!("{prefix}, '{custom_path}']")
-    } else {
-        format!("['{custom_path}']")
-    };
-
-    // Clear built-in terminal binding if set to <Control><Alt>t so custom shortcut wins cleanly.
-    if let Ok(term_out) = Command::new("gsettings")
-        .args(["get", schema, "terminal"])
-        .output()
-        && term_out.status.success()
+        && out.status.success()
     {
-        let cur = String::from_utf8_lossy(&term_out.stdout);
-        if cur.to_lowercase().contains("<control><alt>t")
-            || cur.to_lowercase().contains("<primary><alt>t")
-        {
+        let existing = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        let legacy_paths = [
+            "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/frostterm/",
+            "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/frostyterm/",
+        ];
+        if legacy_paths.iter().any(|p| existing.contains(p)) {
+            let inner = existing
+                .trim_start_matches("@as")
+                .trim()
+                .trim_start_matches('[')
+                .trim_end_matches(']');
+            let kept: Vec<&str> = inner
+                .split(',')
+                .map(|s| s.trim())
+                .filter(|s| {
+                    !s.is_empty() && !legacy_paths.iter().any(|p| s.trim_matches('\'') == *p)
+                })
+                .collect();
+            let updated = if kept.is_empty() {
+                "[]".to_string()
+            } else {
+                format!("[{}]", kept.join(", "))
+            };
             let _ = Command::new("gsettings")
-                .args(["set", schema, "terminal", "[]"])
+                .args(["set", schema, "custom-keybindings", &updated])
                 .status();
         }
     }
 
-    let ok_list = Command::new("gsettings")
-        .args(["set", schema, "custom-keybindings", &new_list])
-        .status()
-        .is_ok_and(|s| s.success());
-    let ok_name = Command::new("gsettings")
-        .args(["set", &custom_schema, "name", "FrostyTerm"])
-        .status()
-        .is_ok_and(|s| s.success());
-    let ok_cmd = Command::new("gsettings")
-        .args(["set", &custom_schema, "command", exe_str])
-        .status()
-        .is_ok_and(|s| s.success());
-    let ok_bind = Command::new("gsettings")
-        .args(["set", &custom_schema, "binding", "<Control><Alt>t"])
-        .status()
-        .is_ok_and(|s| s.success());
-
-    ok_list && ok_name && ok_cmd && ok_bind
+    ok_term
 }

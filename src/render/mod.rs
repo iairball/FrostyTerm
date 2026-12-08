@@ -27,10 +27,15 @@ struct GlassUniforms {
     gradient_intensity: f32,
     inset_alpha: f32,
     time_secs: f32,
-    _pad0: f32,
+    blur_refraction_enabled: f32,
+    blur_strength: f32,
+    refraction_strength: f32,
+    has_backdrop_tex: f32,
+    _pad1: f32,
     bg_color: [f32; 4],
     accent_color: [f32; 4],
     gradient_color: [f32; 4],
+    backdrop_uv_rect: [f32; 4],
 }
 
 #[repr(C)]
@@ -230,14 +235,52 @@ impl GpuContext {
     }
 }
 
+struct EguiMsaaTargets {
+    _msaa_tex: wgpu::Texture,
+    msaa_view: wgpu::TextureView,
+    _resolve_tex: wgpu::Texture,
+    resolve_view: wgpu::TextureView,
+    resolve_bind_group: wgpu::BindGroup,
+}
+
+const EGUI_BLIT_WGSL: &str = r#"
+@group(0) @binding(0)
+var egui_tex: texture_2d<f32>;
+
+@vertex
+fn vs_main(@builtin(vertex_index) idx: u32) -> @builtin(position) vec4<f32> {
+    var positions = array<vec2<f32>, 3>(
+        vec2<f32>(-1.0, -1.0),
+        vec2<f32>(3.0, -1.0),
+        vec2<f32>(-1.0, 3.0),
+    );
+    return vec4<f32>(positions[idx], 0.0, 1.0);
+}
+
+@fragment
+fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    return textureLoad(egui_tex, vec2<i32>(pos.xy), 0);
+}
+"#;
+
 pub struct WindowRenderer {
     pub surface: wgpu::Surface<'static>,
     pub config: wgpu::SurfaceConfiguration,
     pub egui_renderer: egui_wgpu::Renderer,
+    egui_msaa_samples: u32,
+    egui_blit_pipeline: wgpu::RenderPipeline,
+    egui_blit_bgl: wgpu::BindGroupLayout,
+    egui_msaa_targets: Option<EguiMsaaTargets>,
 
     glass_pipeline: wgpu::RenderPipeline,
     glass_uniform_buf: wgpu::Buffer,
+    glass_bgl: wgpu::BindGroupLayout,
     glass_bind_group: wgpu::BindGroup,
+    backdrop_sampler: wgpu::Sampler,
+    _fallback_backdrop_tex: wgpu::Texture,
+    fallback_backdrop_view: wgpu::TextureView,
+    backdrop_origin: Option<(i32, i32, u32, u32, u64)>,
+    backdrop_tex: Option<(u32, u32, wgpu::Texture)>,
 
     term_pipeline: wgpu::RenderPipeline,
     frame_uniform_buf: wgpu::Buffer,
@@ -318,16 +361,105 @@ impl WindowRenderer {
         config.desired_maximum_frame_latency = 2;
         surface.configure(&gpu.device, &config);
 
+        let fmt_features = gpu.adapter.get_texture_format_features(format).flags;
+        let egui_msaa_samples = if fmt_features.contains(
+            wgpu::TextureFormatFeatureFlags::MULTISAMPLE_X4
+                | wgpu::TextureFormatFeatureFlags::MULTISAMPLE_RESOLVE,
+        ) {
+            4
+        } else {
+            1
+        };
+
         let egui_renderer = egui_wgpu::Renderer::new(
             &gpu.device,
             format,
             egui_wgpu::RendererOptions {
-                msaa_samples: 1,
+                msaa_samples: egui_msaa_samples,
                 depth_stencil_format: None,
-                dithering: false,
+                dithering: true,
                 predictable_texture_filtering: false,
             },
         );
+
+        let egui_blit_shader = gpu
+            .device
+            .create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("egui_blit_shader"),
+                source: wgpu::ShaderSource::Wgsl(EGUI_BLIT_WGSL.into()),
+            });
+        let egui_blit_bgl =
+            gpu.device
+                .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                    label: Some("egui_blit_bgl"),
+                    entries: &[wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    }],
+                });
+        let egui_blit_layout =
+            gpu.device
+                .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                    label: Some("egui_blit_layout"),
+                    bind_group_layouts: &[Some(&egui_blit_bgl)],
+                    immediate_size: 0,
+                });
+        let egui_blit_pipeline =
+            gpu.device
+                .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some("egui_blit_pipeline"),
+                    layout: Some(&egui_blit_layout),
+                    vertex: wgpu::VertexState {
+                        module: &egui_blit_shader,
+                        entry_point: Some("vs_main"),
+                        buffers: &[],
+                        compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    },
+                    primitive: wgpu::PrimitiveState::default(),
+                    depth_stencil: None,
+                    multisample: wgpu::MultisampleState::default(),
+                    fragment: Some(wgpu::FragmentState {
+                        module: &egui_blit_shader,
+                        entry_point: Some("fs_main"),
+                        targets: &[Some(wgpu::ColorTargetState {
+                            format,
+                            blend: Some(wgpu::BlendState {
+                                color: wgpu::BlendComponent {
+                                    src_factor: wgpu::BlendFactor::One,
+                                    dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+                                    operation: wgpu::BlendOperation::Add,
+                                },
+                                alpha: wgpu::BlendComponent {
+                                    src_factor: wgpu::BlendFactor::OneMinusDstAlpha,
+                                    dst_factor: wgpu::BlendFactor::One,
+                                    operation: wgpu::BlendOperation::Add,
+                                },
+                            }),
+                            write_mask: wgpu::ColorWrites::ALL,
+                        })],
+                        compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    }),
+                    multiview_mask: None,
+                    cache: None,
+                });
+        let egui_msaa_targets = if egui_msaa_samples > 1 {
+            Some(create_egui_msaa_targets(
+                &gpu.device,
+                &egui_blit_bgl,
+                format,
+                width,
+                height,
+                egui_msaa_samples,
+            ))
+        } else {
+            None
+        };
 
         // 1) Glass background pipeline
         let glass_shader = gpu
@@ -344,29 +476,102 @@ impl WindowRenderer {
             mapped_at_creation: false,
         });
 
+        let backdrop_sampler = gpu.device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("backdrop_sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+
+        let fallback_backdrop_tex = gpu.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("fallback_backdrop"),
+            size: wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        gpu.queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &fallback_backdrop_tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &[0, 0, 0, 0],
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(4),
+                rows_per_image: Some(1),
+            },
+            wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+        );
+        let fallback_backdrop_view =
+            fallback_backdrop_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
         let glass_bgl = gpu
             .device
             .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("glass_bgl"),
-                entries: &[wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Uniform,
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
                     },
-                    count: None,
-                }],
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 2,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                ],
             });
 
         let glass_bind_group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("glass_bg"),
             layout: &glass_bgl,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: glass_uniform_buf.as_entire_binding(),
-            }],
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: glass_uniform_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&backdrop_sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&fallback_backdrop_view),
+                },
+            ],
         });
 
         let glass_layout = gpu
@@ -529,9 +734,19 @@ impl WindowRenderer {
             surface,
             config,
             egui_renderer,
+            egui_msaa_samples,
+            egui_blit_pipeline,
+            egui_blit_bgl,
+            egui_msaa_targets,
             glass_pipeline,
             glass_uniform_buf,
+            glass_bgl,
             glass_bind_group,
+            backdrop_sampler,
+            _fallback_backdrop_tex: fallback_backdrop_tex,
+            fallback_backdrop_view,
+            backdrop_origin: None,
+            backdrop_tex: None,
             term_pipeline,
             frame_uniform_buf,
             frame_bind_group,
@@ -542,6 +757,117 @@ impl WindowRenderer {
         })
     }
 
+    pub fn backdrop_size(&self) -> Option<(u32, u32)> {
+        self.backdrop_tex.as_ref().map(|(w, h, _)| (*w, *h))
+    }
+
+    pub fn backdrop_origin(&self) -> Option<(i32, i32, u32, u32, u64)> {
+        self.backdrop_origin
+    }
+
+    pub fn clear_backdrop(&mut self, device: &wgpu::Device) {
+        self.backdrop_origin = None;
+        if self.backdrop_tex.take().is_some() {
+            self.glass_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("glass_bg_fallback"),
+                layout: &self.glass_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: self.glass_uniform_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::Sampler(&self.backdrop_sampler),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::TextureView(&self.fallback_backdrop_view),
+                    },
+                ],
+            });
+        }
+    }
+
+    pub fn upload_backdrop(
+        &mut self,
+        gpu: &GpuContext,
+        cap: &crate::system::x11_wayland::CapturedBackdrop,
+    ) {
+        if cap.width == 0 || cap.height == 0 {
+            return;
+        }
+        let recreate = self
+            .backdrop_tex
+            .as_ref()
+            .is_none_or(|(w, h, _)| *w != cap.width || *h != cap.height);
+        if recreate {
+            let tex = gpu.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("x11_backdrop"),
+                size: wgpu::Extent3d {
+                    width: cap.width,
+                    height: cap.height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+            self.glass_bind_group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("glass_bg_backdrop"),
+                layout: &self.glass_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: self.glass_uniform_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::Sampler(&self.backdrop_sampler),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::TextureView(&view),
+                    },
+                ],
+            });
+            self.backdrop_tex = Some((cap.width, cap.height, tex));
+        }
+        self.backdrop_origin = Some((
+            cap.origin_x,
+            cap.origin_y,
+            cap.width,
+            cap.height,
+            cap.content_rev,
+        ));
+
+        if let Some((_, _, tex)) = &self.backdrop_tex {
+            gpu.queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: tex,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &cap.rgba,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(cap.width * 4),
+                    rows_per_image: Some(cap.height),
+                },
+                wgpu::Extent3d {
+                    width: cap.width,
+                    height: cap.height,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
+    }
+
     pub fn resize(&mut self, device: &wgpu::Device, width: u32, height: u32) {
         if width == 0 || height == 0 {
             return;
@@ -549,6 +875,16 @@ impl WindowRenderer {
         self.config.width = width;
         self.config.height = height;
         self.surface.configure(device, &self.config);
+        if self.egui_msaa_samples > 1 {
+            self.egui_msaa_targets = Some(create_egui_msaa_targets(
+                device,
+                &self.egui_blit_bgl,
+                self.config.format,
+                width,
+                height,
+                self.egui_msaa_samples,
+            ));
+        }
         self.needs_reconfigure = false;
     }
 
@@ -558,10 +894,12 @@ impl WindowRenderer {
         gpu: &mut GpuContext,
         cfg: &Config,
         scale_factor: f32,
+        egui_pixels_per_point: f32,
         dt: f32,
         time_secs: f32,
         window_focused: bool,
         is_snapped_or_tiled: bool,
+        window_pos_px: (i32, i32),
         panes_layout: &[(PaneId, RectPx)],
         dividers: &[SplitDivider],
         active_pane_id: PaneId,
@@ -582,7 +920,22 @@ impl WindowRenderer {
         let w_px = self.config.width as f32;
         let h_px = self.config.height as f32;
         let effective_border_radius = cfg.effective_border_radius(is_snapped_or_tiled);
-        let effective_opacity = cfg.effective_opacity(is_snapped_or_tiled);
+        let native_liquid_glass =
+            cfg!(target_os = "macos") && cfg.effective_macos_liquid_glass(is_snapped_or_tiled);
+        let effective_opacity = effective_glass_fill_opacity(
+            cfg.effective_opacity(is_snapped_or_tiled),
+            native_liquid_glass,
+            cfg.is_light_theme(),
+        );
+        let blur_refraction_active =
+            !native_liquid_glass && cfg.effective_blur_refraction(is_snapped_or_tiled);
+        let has_backdrop = blur_refraction_active && self.backdrop_tex.is_some();
+
+        let backdrop_uv_rect = compute_backdrop_uv_rect(
+            self.backdrop_origin,
+            window_pos_px,
+            (self.config.width, self.config.height),
+        );
 
         // Update uniforms
         let glass_uniforms = GlassUniforms {
@@ -600,10 +953,15 @@ impl WindowRenderer {
             gradient_intensity: cfg.gradient_intensity,
             inset_alpha: cfg.inset_outline_alpha,
             time_secs,
-            _pad0: 0.0,
+            blur_refraction_enabled: if blur_refraction_active { 1.0 } else { 0.0 },
+            blur_strength: cfg.blur_strength,
+            refraction_strength: cfg.refraction_strength,
+            has_backdrop_tex: if has_backdrop { 1.0 } else { 0.0 },
+            _pad1: 0.0,
             bg_color: rgb_to_vec4(cfg.bg_color, 1.0),
             accent_color: rgb_to_vec4(cfg.accent_color, 1.0),
             gradient_color: rgb_to_vec4(cfg.gradient_color, 1.0),
+            backdrop_uv_rect,
         };
         gpu.queue.write_buffer(
             &self.glass_uniform_buf,
@@ -651,7 +1009,13 @@ impl WindowRenderer {
             let is_active = pane_id == active_pane_id;
             if multi_pane && !is_active {
                 // Dim inactive split slightly
-                let dim_a = if cfg.is_light_theme() { 0.07 } else { 0.14 };
+                let dim_a = if cfg.is_light_theme() {
+                    0.07
+                } else if native_liquid_glass {
+                    0.09
+                } else {
+                    0.14
+                };
                 bg_quads.push(QuadInstance::solid(
                     rect.x,
                     rect.y,
@@ -677,6 +1041,7 @@ impl WindowRenderer {
                 dt,
                 time_secs,
                 is_active && window_focused,
+                native_liquid_glass,
                 link_for_pane,
                 &mut gpu.text_engine,
                 &mut bg_quads,
@@ -824,7 +1189,7 @@ impl WindowRenderer {
         // Update egui textures & buffers
         let screen_desc = egui_wgpu::ScreenDescriptor {
             size_in_pixels: [self.config.width, self.config.height],
-            pixels_per_point: scale_factor,
+            pixels_per_point: egui_pixels_per_point,
         };
         for (id, deltas) in egui_textures_delta.set.drain() {
             for delta in deltas {
@@ -906,28 +1271,14 @@ impl WindowRenderer {
             }
         }
 
-        // Pass 3: egui frosted overlay UI (popups, config, wizard, tab strip, etc.)
+        // Pass 3: egui frosted overlay UI (4x MSAA resolve + 1:1 blit when supported)
         if !egui_primitives.is_empty() {
-            let pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("egui_pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &target_view,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Load,
-                        store: wgpu::StoreOp::Store,
-                    },
-                    depth_slice: None,
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            self.egui_renderer.render(
-                &mut pass.forget_lifetime(),
+            self.render_egui_overlay(
+                &mut encoder,
+                &target_view,
                 egui_primitives,
                 &screen_desc,
+                false,
             );
         }
 
@@ -940,6 +1291,191 @@ impl WindowRenderer {
             self.egui_renderer.free_texture(&id);
         }
     }
+
+    pub fn render_egui_overlay(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        target_view: &wgpu::TextureView,
+        egui_primitives: &[egui::ClippedPrimitive],
+        screen_desc: &egui_wgpu::ScreenDescriptor,
+        clear_target: bool,
+    ) {
+        let target_load = if clear_target {
+            wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)
+        } else {
+            wgpu::LoadOp::Load
+        };
+        if let Some(msaa) = &self.egui_msaa_targets {
+            {
+                let pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("egui_msaa_pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &msaa.msaa_view,
+                        resolve_target: Some(&msaa.resolve_view),
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                            store: wgpu::StoreOp::Discard,
+                        },
+                        depth_slice: None,
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                self.egui_renderer.render(
+                    &mut pass.forget_lifetime(),
+                    egui_primitives,
+                    screen_desc,
+                );
+            }
+            {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("egui_blit_pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: target_view,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: target_load,
+                            store: wgpu::StoreOp::Store,
+                        },
+                        depth_slice: None,
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                pass.set_pipeline(&self.egui_blit_pipeline);
+                pass.set_bind_group(0, &msaa.resolve_bind_group, &[]);
+                pass.draw(0..3, 0..1);
+            }
+        } else {
+            let pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("egui_pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: target_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: target_load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                    depth_slice: None,
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            self.egui_renderer.render(
+                &mut pass.forget_lifetime(),
+                egui_primitives,
+                screen_desc,
+            );
+        }
+    }
+}
+
+fn create_egui_msaa_targets(
+    device: &wgpu::Device,
+    blit_bgl: &wgpu::BindGroupLayout,
+    format: wgpu::TextureFormat,
+    width: u32,
+    height: u32,
+    samples: u32,
+) -> EguiMsaaTargets {
+    let w = width.max(1);
+    let h = height.max(1);
+    let msaa_tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("egui_msaa_tex"),
+        size: wgpu::Extent3d {
+            width: w,
+            height: h,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: samples,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+    });
+    let msaa_view = msaa_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+    let resolve_tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("egui_resolve_tex"),
+        size: wgpu::Extent3d {
+            width: w,
+            height: h,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+    });
+    let resolve_view = resolve_tex.create_view(&wgpu::TextureViewDescriptor::default());
+    let resolve_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("egui_resolve_bg"),
+        layout: blit_bgl,
+        entries: &[wgpu::BindGroupEntry {
+            binding: 0,
+            resource: wgpu::BindingResource::TextureView(&resolve_view),
+        }],
+    });
+    EguiMsaaTargets {
+        _msaa_tex: msaa_tex,
+        msaa_view,
+        _resolve_tex: resolve_tex,
+        resolve_view,
+        resolve_bind_group,
+    }
+}
+
+pub fn compute_backdrop_uv_rect(
+    origin: Option<(i32, i32, u32, u32, u64)>,
+    win_pos: (i32, i32),
+    win_size: (u32, u32),
+) -> [f32; 4] {
+    if let Some((bx, by, bw, bh, _)) = origin
+        && bw > 0
+        && bh > 0
+    {
+        [
+            (win_pos.0 - bx) as f32 / bw as f32,
+            (win_pos.1 - by) as f32 / bh as f32,
+            win_size.0 as f32 / bw as f32,
+            win_size.1 as f32 / bh as f32,
+        ]
+    } else {
+        [0.0, 0.0, 1.0, 1.0]
+    }
+}
+
+/// Scales down the WGSL background wash when native macOS Liquid Glass (`NSGlassEffectView`)
+/// renders underneath the transparent Metal surface, preserving refraction clarity without
+/// sacrificing glyph contrast.
+pub fn effective_glass_fill_opacity(
+    effective_opacity: f32,
+    native_liquid_glass: bool,
+    is_light_theme: bool,
+) -> f32 {
+    if !native_liquid_glass {
+        return effective_opacity;
+    }
+    if is_light_theme {
+        (effective_opacity * 0.48).clamp(0.18, 0.48)
+    } else {
+        (effective_opacity * 0.34).clamp(0.10, 0.36)
+    }
+}
+
+/// Slightly reduces explicit ANSI cell background fill alpha under native macOS Liquid Glass so
+/// TUI panels keep crisp contrast while showing native depth behind them.
+pub fn effective_cell_bg_alpha(native_liquid_glass: bool) -> f32 {
+    if native_liquid_glass { 0.78 } else { 0.92 }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -953,6 +1489,7 @@ fn build_pane_quads(
     dt: f32,
     time_secs: f32,
     is_focused_pane: bool,
+    native_liquid_glass: bool,
     hovered_link: Option<&DetectedLink>,
     text_engine: &mut TextEngine,
     bg_quads: &mut Vec<QuadInstance>,
@@ -1037,10 +1574,11 @@ fn build_pane_quads(
             fg_alpha = 0.0;
         }
 
+        let cell_bg_alpha = effective_cell_bg_alpha(native_liquid_glass);
         let final_bg = if is_selected {
             Some(sel_bg)
         } else {
-            bg_opt.map(|c| rgb_to_vec4(c, 0.92))
+            bg_opt.map(|c| rgb_to_vec4(c, cell_bg_alpha))
         };
 
         let ch = if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
@@ -1406,21 +1944,52 @@ pub fn extract_viewport_line_and_osc8(
     pane: &Pane,
     row_viewport: usize,
     col: usize,
-) -> (Vec<char>, Option<String>) {
-    let grid = pane.term.grid();
+) -> (Vec<char>, Option<(String, usize, usize)>) {
+    extract_grid_line_and_osc8(pane.term.grid(), pane.cols, row_viewport, col)
+}
+
+fn extract_grid_line_and_osc8(
+    grid: &alacritty_terminal::grid::Grid<alacritty_terminal::term::cell::Cell>,
+    cols: usize,
+    row_viewport: usize,
+    col: usize,
+) -> (Vec<char>, Option<(String, usize, usize)>) {
     let display_offset = grid.display_offset();
     let p: Point = alacritty_terminal::term::viewport_to_point(
         display_offset,
         Point::new(row_viewport, Column(col)),
     );
     let line = &grid[Line(p.line.0)];
-    let mut chars = Vec::with_capacity(pane.cols);
-    for c in 0..pane.cols {
+    let mut chars = Vec::with_capacity(cols);
+    for c in 0..cols {
         chars.push(line[Column(c)].c);
     }
-    let osc8 = line[Column(col.min(pane.cols.saturating_sub(1)))]
-        .hyperlink()
-        .map(|h| h.uri().to_string());
+    let max_col = cols.saturating_sub(1);
+    let hover_col = col.min(max_col);
+    let osc8 = if cols > 0
+        && let Some(link) = line[Column(hover_col)].hyperlink()
+    {
+        let uri = link.uri().to_string();
+        let mut start = hover_col;
+        while start > 0
+            && line[Column(start - 1)]
+                .hyperlink()
+                .is_some_and(|h| h.uri() == uri)
+        {
+            start -= 1;
+        }
+        let mut end = hover_col;
+        while end < max_col
+            && line[Column(end + 1)]
+                .hyperlink()
+                .is_some_and(|h| h.uri() == uri)
+        {
+            end += 1;
+        }
+        Some((uri, start, end))
+    } else {
+        None
+    };
     (chars, osc8)
 }
 
@@ -1732,5 +2301,59 @@ mod tests {
         assert_eq!(ensure_readable_on_light([255, 255, 255], bg, fallback), fallback);
         // Readable blue stays untouched
         assert_eq!(ensure_readable_on_light([38, 139, 210], bg, fallback), [38, 139, 210]);
+    }
+
+    #[test]
+    fn glass_uniforms_matches_wgsl_16_byte_alignment() {
+        assert_eq!(std::mem::size_of::<GlassUniforms>(), 128);
+        assert_eq!(std::mem::size_of::<GlassUniforms>() % 16, 0);
+    }
+
+    #[test]
+    fn backdrop_uv_rect_maps_window_within_monitor() {
+        let uv = compute_backdrop_uv_rect(Some((0, 0, 1920, 1080, 1)), (480, 270), (960, 540));
+        assert!((uv[0] - 0.25).abs() < 1e-5);
+        assert!((uv[1] - 0.25).abs() < 1e-5);
+        assert!((uv[2] - 0.5).abs() < 1e-5);
+        assert!((uv[3] - 0.5).abs() < 1e-5);
+        assert_eq!(compute_backdrop_uv_rect(None, (10, 20), (800, 600)), [0.0, 0.0, 1.0, 1.0]);
+    }
+
+    #[test]
+    fn native_liquid_glass_lowers_bg_fill_without_changing_standard_opacity() {
+        assert!((effective_glass_fill_opacity(0.78, false, false) - 0.78).abs() < f32::EPSILON);
+        assert!((effective_cell_bg_alpha(false) - 0.92).abs() < f32::EPSILON);
+
+        let dark_alpha = effective_glass_fill_opacity(0.78, true, false);
+        let light_alpha = effective_glass_fill_opacity(0.78, true, true);
+        assert!((0.10..0.38).contains(&dark_alpha));
+        assert!(light_alpha < 0.50 && light_alpha > dark_alpha);
+        assert!(effective_cell_bg_alpha(true) < 0.92);
+    }
+
+    #[test]
+    fn osc8_hyperlink_scans_full_contiguous_span() {
+        use alacritty_terminal::Term;
+        use alacritty_terminal::event::VoidListener;
+        use alacritty_terminal::term::Config as TermConfig;
+        use alacritty_terminal::vte::ansi::Processor;
+
+        let dims = crate::terminal::TermDimensions { cols: 40, lines: 10 };
+        let mut term = Term::new(TermConfig::default(), &dims, VoidListener);
+        let mut proc: Processor = Processor::new();
+        proc.advance(
+            &mut term,
+            b"Click \x1b]8;;https://example.com\x1b\\here today\x1b]8;;\x1b\\ ok",
+        );
+
+        let (chars, span) = extract_grid_line_and_osc8(term.grid(), 40, 0, 8);
+        assert_eq!(chars[6..16].iter().collect::<String>(), "here today");
+        assert_eq!(
+            span,
+            Some(("https://example.com".to_string(), 6, 15))
+        );
+        // Hovering outside the hyperlink yields None
+        let (_, outside) = extract_grid_line_and_osc8(term.grid(), 40, 0, 2);
+        assert_eq!(outside, None);
     }
 }

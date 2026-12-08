@@ -5,7 +5,7 @@ pub mod stream;
 
 use crate::commands::SplitDirection;
 use crate::config::Config;
-use crate::system;
+use crate::system::{self, frosty_fetch::{self, FrostyInfo}};
 use alacritty_terminal::Term;
 use alacritty_terminal::event::{Event as TermEvent, EventListener};
 use alacritty_terminal::grid::{Dimensions, Scroll};
@@ -90,6 +90,15 @@ pub struct PasswordPromptState {
     pub message: String,
 }
 
+/// Active full-pane `/frosty` alternate-screen view and optional reveal animation state.
+#[derive(Debug, Clone)]
+pub struct FrostyView {
+    pub info: FrostyInfo,
+    pub frame: usize,
+    pub total_frames: usize,
+    pub next_frame_at: Option<Instant>,
+}
+
 pub struct Pane {
     pub id: PaneId,
     pub term: Term<TermEventProxy>,
@@ -101,6 +110,7 @@ pub struct Pane {
     pub graphics: GraphicsState,
     pub title: String,
     pub osc7_cwd: Option<PathBuf>,
+    pub has_live_osc7_cwd: bool,
     pub exited: bool,
 
     pub cols: usize,
@@ -127,6 +137,9 @@ pub struct Pane {
     pub password_prompt: Option<PasswordPromptState>,
     pub suppressed_pw_prompt_until_newline: bool,
     pub pending_ssh_target: Option<String>,
+
+    // Active full-pane /frosty view
+    pub frosty_view: Option<FrostyView>,
 
     // Smooth caret visual coordinates (in pane-local pixels)
     pub caret_visual_x: f32,
@@ -183,6 +196,7 @@ impl Pane {
             graphics: GraphicsState::default(),
             title: "Shell".to_string(),
             osc7_cwd: working_dir.map(PathBuf::from),
+            has_live_osc7_cwd: false,
             exited: false,
             cols: cols.max(2),
             lines: lines.max(2),
@@ -202,6 +216,7 @@ impl Pane {
             password_prompt: None,
             suppressed_pw_prompt_until_newline: false,
             pending_ssh_target: None,
+            frosty_view: None,
             caret_visual_x: 0.0,
             caret_visual_y: 0.0,
             caret_initialized: false,
@@ -224,22 +239,31 @@ impl Pane {
         let pw = (cols as f32 * self.cell_w).round().max(1.0) as u16;
         let ph = (lines as f32 * self.cell_h).round().max(1.0) as u16;
         self.pty.resize(lines as u16, cols as u16, pw, ph);
+        self.redraw_frosty_view();
     }
 
     pub fn current_cwd(&self) -> Option<PathBuf> {
-        self.pty.current_cwd().or_else(|| self.osc7_cwd.clone())
+        resolve_pane_cwd(self.has_live_osc7_cwd, self.osc7_cwd.as_ref(), || {
+            self.pty.current_cwd()
+        })
     }
 
     pub fn is_alt_screen(&self) -> bool {
         self.term.mode().contains(TermMode::ALT_SCREEN)
     }
 
+    /// Returns true when prompt tracking and `/` slash commands may be evaluated
+    /// (primary screen with either an idle local shell or an active foreground `ssh` session).
+    pub fn can_track_prompt(&self) -> bool {
+        can_track_prompt_state(
+            self.is_alt_screen(),
+            self.pty.is_foreground_busy(),
+            self.pty.is_foreground_ssh(),
+        )
+    }
+
     pub fn is_at_empty_prompt(&self) -> bool {
-        if self.exited
-            || self.is_alt_screen()
-            || self.pty.is_foreground_busy()
-            || self.password_prompt.is_some()
-        {
+        if self.exited || self.password_prompt.is_some() || !self.can_track_prompt() {
             return false;
         }
         check_empty_prompt_grid(
@@ -254,7 +278,149 @@ impl Pane {
         self.processor.advance(&mut self.term, text.as_bytes());
     }
 
+    fn reset_prompt_after_local_block(&mut self) {
+        self.typed_line.clear();
+        self.prompt_idle_cursor = None;
+        self.user_interacted_at_prompt = false;
+        self.stream_pre.clear_plain_tail();
+    }
+
+    pub fn has_frosty_view(&self) -> bool {
+        self.frosty_view.is_some()
+    }
+
+    pub fn next_frosty_frame_at(&self) -> Option<Instant> {
+        self.frosty_view.as_ref().and_then(|v| v.next_frame_at)
+    }
+
+    pub fn update_frosty_window_size(&mut self, width: u32, height: u32) {
+        if let Some(view) = self.frosty_view.as_mut() {
+            view.info.window_width = width;
+            view.info.window_height = height;
+        }
+    }
+
+    /// Opens the full-pane `/frosty` alternate-screen view, or prints a `/resize` notice inline
+    /// when the active pane is smaller than `info.min_grid_size()`.
+    pub fn open_frosty_view(&mut self, info: FrostyInfo) {
+        if self.exited || (self.is_alt_screen() && !self.has_frosty_view()) {
+            return;
+        }
+        let (min_cols, min_lines) = info.min_grid_size();
+        if self.cols < min_cols || self.lines < min_lines {
+            if self.has_frosty_view() {
+                self.close_frosty_view();
+            }
+            self.record_local_ansi(&info.render_inline_too_small(self.cell_w, self.cell_h));
+            self.reset_prompt_after_local_block();
+            if !self.pty.is_foreground_busy() {
+                self.pty.write_bytes(b"\n");
+            }
+            return;
+        }
+
+        if self.term.grid().display_offset() > 0 {
+            self.term.scroll_display(Scroll::Bottom);
+        }
+
+        let total = frosty_fetch::FROSTY_TOTAL_FRAMES;
+        let full0 = frosty_fetch::render_frosty_fullpane(
+            0,
+            total,
+            self.cols,
+            self.lines,
+            self.cell_w,
+            self.cell_h,
+            &info,
+        );
+        let already_in_alt = self.has_frosty_view() && self.is_alt_screen();
+        let seq = if already_in_alt {
+            frosty_fetch::format_frosty_alt_redraw(&full0)
+        } else {
+            frosty_fetch::format_frosty_alt_enter(&full0)
+        };
+        self.record_local_ansi(&seq);
+        self.frosty_view = Some(FrostyView {
+            info,
+            frame: 0,
+            total_frames: total,
+            next_frame_at: Some(
+                Instant::now() + Duration::from_millis(frosty_fetch::FROSTY_FRAME_INTERVAL_MS),
+            ),
+        });
+    }
+
+    /// Advances the active `/frosty` reveal animation cleanly, holding the final settled view.
+    pub fn advance_frosty_view(&mut self, now: Instant) -> bool {
+        if self.exited || !self.is_alt_screen() {
+            self.frosty_view = None;
+            return false;
+        }
+        let redraw_seq = {
+            let Some(view) = self.frosty_view.as_mut() else {
+                return false;
+            };
+            let Some(next_at) = view.next_frame_at else {
+                return false;
+            };
+            if now < next_at {
+                return false;
+            }
+            let next_frame = (view.frame + 1).min(view.total_frames.saturating_sub(1));
+            view.frame = next_frame;
+            view.next_frame_at = if view.frame + 1 >= view.total_frames {
+                None
+            } else {
+                Some(now + Duration::from_millis(frosty_fetch::FROSTY_FRAME_INTERVAL_MS))
+            };
+            let full = frosty_fetch::render_frosty_fullpane(
+                view.frame,
+                view.total_frames,
+                self.cols,
+                self.lines,
+                self.cell_w,
+                self.cell_h,
+                &view.info,
+            );
+            frosty_fetch::format_frosty_alt_redraw(&full)
+        };
+        self.record_local_ansi(&redraw_seq);
+        true
+    }
+
+    /// Re-renders the active `/frosty` view at the current pane dimensions.
+    pub fn redraw_frosty_view(&mut self) {
+        if self.exited || !self.is_alt_screen() {
+            return;
+        }
+        let Some(view) = self.frosty_view.as_ref() else {
+            return;
+        };
+        let full = frosty_fetch::render_frosty_fullpane(
+            view.frame,
+            view.total_frames,
+            self.cols,
+            self.lines,
+            self.cell_w,
+            self.cell_h,
+            &view.info,
+        );
+        self.record_local_ansi(&frosty_fetch::format_frosty_alt_redraw(&full));
+    }
+
+    /// Exits the `/frosty` alternate-screen view cleanly without writing to the PTY.
+    pub fn close_frosty_view(&mut self) {
+        if self.frosty_view.take().is_none() {
+            return;
+        }
+        if !self.exited {
+            self.record_local_ansi(frosty_fetch::FROSTY_ALT_EXIT);
+        }
+        self.reset_prompt_after_local_block();
+    }
+
     pub fn clear_screen_and_scrollback(&mut self) {
+        self.close_frosty_view();
         self.graphics.clear();
         self.processor.advance(&mut self.term, b"\x1b[3J\x1b[2J\x1b[H");
         if !self.pty.is_foreground_busy() && !self.is_alt_screen() {
@@ -381,6 +547,7 @@ impl Pane {
                         let p = PathBuf::from(path);
                         if p.is_dir() {
                             self.osc7_cwd = Some(p);
+                            self.has_live_osc7_cwd = true;
                         }
                     }
                     StreamChunk::KittyApc(body) => {
@@ -531,13 +698,21 @@ impl Pane {
         // Record idle prompt cursor position once shell finishes painting its prompt
         if self.has_received_output
             && self.prompt_idle_cursor.is_none()
-            && !is_busy
-            && !self.is_alt_screen()
+            && self.can_track_prompt()
+            && self.password_prompt.is_none()
             && self.typed_line.is_empty()
             && self.last_output_time.elapsed() > Duration::from_millis(35)
         {
             let cur = self.term.grid().cursor.point;
             self.prompt_idle_cursor = Some((cur.line.0, cur.column.0));
+        }
+
+        if self.has_frosty_view() {
+            if self.exited || !self.is_alt_screen() {
+                self.frosty_view = None;
+            } else if had_output {
+                self.redraw_frosty_view();
+            }
         }
 
         (had_output, finished_notice)
@@ -1072,6 +1247,23 @@ pub fn check_empty_prompt_grid<T>(
     typed_line.is_empty()
 }
 
+fn can_track_prompt_state(alt_screen: bool, fg_busy: bool, fg_ssh: bool) -> bool {
+    !alt_screen && (!fg_busy || fg_ssh)
+}
+
+fn resolve_pane_cwd(
+    has_live_osc7: bool,
+    osc7_cwd: Option<&PathBuf>,
+    pty_cwd: impl FnOnce() -> Option<PathBuf>,
+) -> Option<PathBuf> {
+    if has_live_osc7
+        && let Some(osc7) = osc7_cwd
+    {
+        return Some(osc7.clone());
+    }
+    pty_cwd().or_else(|| osc7_cwd.cloned())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1124,6 +1316,21 @@ mod tests {
     }
 
     #[test]
+    fn prompt_tracking_allows_local_and_ssh_but_blocks_alt_screen_and_other_busy() {
+        // Local idle shell
+        assert!(can_track_prompt_state(false, false, false));
+        // Active SSH session on primary screen (remote shell prompt)
+        assert!(can_track_prompt_state(false, true, true));
+        // Remote TUI (vim/nano/htop/less) uses alt screen -> blocked
+        assert!(!can_track_prompt_state(true, true, true));
+        // Local TUI on alt screen -> blocked
+        assert!(!can_track_prompt_state(true, false, false));
+        assert!(!can_track_prompt_state(true, true, false));
+        // Local non-SSH foreground command (e.g. tail/cat/build) -> blocked
+        assert!(!can_track_prompt_state(false, true, false));
+    }
+
+    #[test]
     fn split_tree_splits_layouts_and_removes_cleanly() {
         let mut root = PaneNode::Leaf(1);
         assert!(root.split_leaf(1, SplitDirection::Horizontal, 2));
@@ -1153,6 +1360,29 @@ mod tests {
         let mut remaining = Vec::new();
         nr.all_panes(&mut remaining);
         assert_eq!(remaining, vec![1, 3]);
+    }
+
+    #[test]
+    fn resolve_pane_cwd_prefers_pty_until_live_osc7_arrives() {
+        let seed = PathBuf::from("/initial/seed");
+        let pty_cd = PathBuf::from("/updated/via/cd");
+        let live_osc7 = PathBuf::from("/updated/via/osc7");
+
+        // Before any live OSC-7 arrives, pty cwd (from `cd`) takes precedence over seed
+        assert_eq!(
+            resolve_pane_cwd(false, Some(&seed), || Some(pty_cd.clone())),
+            Some(pty_cd)
+        );
+        // Once live OSC-7 has been received, osc7 wins without needing pty lookup
+        let mut called = false;
+        assert_eq!(
+            resolve_pane_cwd(true, Some(&live_osc7), || {
+                called = true;
+                None
+            }),
+            Some(live_osc7)
+        );
+        assert!(!called);
     }
 }
 

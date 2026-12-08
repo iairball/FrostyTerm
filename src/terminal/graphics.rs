@@ -1,9 +1,11 @@
 use base64::Engine as _;
 use flate2::read::ZlibDecoder;
 use icy_sixel::SixelImage;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::sync::Arc;
+
+const MAX_UNPLACED_IMAGES: usize = 16;
 
 #[derive(Debug, Clone)]
 pub struct DecodedImage {
@@ -11,6 +13,7 @@ pub struct DecodedImage {
     pub height_px: u32,
     pub rgba: Arc<Vec<u8>>,
     pub revision: u64,
+    pub has_been_placed: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -70,11 +73,37 @@ impl GraphicsState {
         if lines_up == 0 {
             return;
         }
+        let prev_len = self.placements.len();
         let min_line = -(max_scrollback as i32);
         self.placements.retain_mut(|p| {
             p.anchor_line -= lines_up;
             p.anchor_line + (p.rows as i32) >= min_line
         });
+        if self.placements.len() < prev_len {
+            self.prune_orphaned_images();
+        }
+    }
+
+    /// Removes images whose placements scrolled off while keeping unplaced `a=t` images
+    /// up to `MAX_UNPLACED_IMAGES`.
+    fn prune_orphaned_images(&mut self) {
+        let active_ids: HashSet<u32> = self.placements.iter().map(|p| p.image_id).collect();
+        self.images
+            .retain(|id, img| active_ids.contains(id) || !img.has_been_placed);
+
+        let mut unplaced: Vec<(u64, u32)> = self
+            .images
+            .iter()
+            .filter(|(id, img)| !active_ids.contains(id) && !img.has_been_placed)
+            .map(|(&id, img)| (img.revision, id))
+            .collect();
+        if unplaced.len() > MAX_UNPLACED_IMAGES {
+            unplaced.sort_unstable();
+            let excess = unplaced.len() - MAX_UNPLACED_IMAGES;
+            for (_, id) in unplaced.into_iter().take(excess) {
+                self.images.remove(&id);
+            }
+        }
     }
 
     pub fn handle_sixel(
@@ -102,6 +131,7 @@ impl GraphicsState {
                 height_px: h,
                 rgba: Arc::new(decoded.pixels),
                 revision: self.revision_counter,
+                has_been_placed: true,
             },
         );
 
@@ -227,8 +257,12 @@ impl GraphicsState {
                     height_px: h,
                     rgba: Arc::new(rgba),
                     revision: self.revision_counter,
+                    has_been_placed: action != "t",
                 },
             );
+            if action == "t" {
+                self.prune_orphaned_images();
+            }
             id
         };
 
@@ -246,19 +280,27 @@ impl GraphicsState {
         }
 
         // `a=T` or `a=p`: place image at cursor
-        let Some(img) = self.images.get(&image_id) else {
-            return GraphicsCommandOutcome::None;
+        let (cols, rows) = {
+            let Some(img) = self.images.get_mut(&image_id) else {
+                return GraphicsCommandOutcome::None;
+            };
+            img.has_been_placed = true;
+            let cols = params
+                .get("c")
+                .and_then(|s| s.parse::<u16>().ok())
+                .filter(|&c| c > 0)
+                .unwrap_or_else(|| {
+                    ((img.width_px as f32) / cell_w.max(1.0)).ceil().max(1.0) as u16
+                });
+            let rows = params
+                .get("r")
+                .and_then(|s| s.parse::<u16>().ok())
+                .filter(|&r| r > 0)
+                .unwrap_or_else(|| {
+                    ((img.height_px as f32) / cell_h.max(1.0)).ceil().max(1.0) as u16
+                });
+            (cols, rows)
         };
-        let cols = params
-            .get("c")
-            .and_then(|s| s.parse::<u16>().ok())
-            .filter(|&c| c > 0)
-            .unwrap_or_else(|| ((img.width_px as f32) / cell_w.max(1.0)).ceil().max(1.0) as u16);
-        let rows = params
-            .get("r")
-            .and_then(|s| s.parse::<u16>().ok())
-            .filter(|&r| r > 0)
-            .unwrap_or_else(|| ((img.height_px as f32) / cell_h.max(1.0)).ceil().max(1.0) as u16);
 
         let pixel_w = (cols as f32 * cell_w).round().max(1.0) as u32;
         let pixel_h = (rows as f32 * cell_h).round().max(1.0) as u32;
@@ -382,6 +424,26 @@ mod tests {
         let rows = gfx.handle_sixel(sixel, 0, 0, 10.0, 20.0);
         assert!(rows.is_some());
         assert_eq!(gfx.placements.len(), 1);
+    }
+
+    #[test]
+    fn scroll_eviction_prunes_orphaned_images_and_preserves_unplaced_a_t() {
+        let mut gfx = GraphicsState::default();
+        let b64 = base64::engine::general_purpose::STANDARD.encode([255u8, 0, 0, 255]);
+
+        // Image 1 placed high up (will scroll out of scrollback)
+        gfx.handle_kitty_apc(&format!("a=T,f=32,s=1,v=1,i=1;{b64}"), -9, 0, 10.0, 20.0);
+        // Image 2 placed near current cursor (stays alive)
+        gfx.handle_kitty_apc(&format!("a=T,f=32,s=1,v=1,i=2;{b64}"), 5, 0, 10.0, 20.0);
+        // Image 3 preloaded via `a=t` (no placement yet, should remain cached)
+        gfx.handle_kitty_apc(&format!("a=t,f=32,s=1,v=1,i=3;{b64}"), 5, 0, 10.0, 20.0);
+
+        assert_eq!(gfx.images.len(), 3);
+        // Scroll up 5 lines with max_scrollback = 10 -> image 1 moves to -14 + 1 = -13 (< -10) and is evicted
+        gfx.scroll_placements(5, 10);
+        assert!(!gfx.images.contains_key(&1), "evicted image should be pruned");
+        assert!(gfx.images.contains_key(&2), "active placed image must stay");
+        assert!(gfx.images.contains_key(&3), "unplaced a=t preload must stay");
     }
 }
 

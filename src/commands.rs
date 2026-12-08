@@ -161,6 +161,12 @@ pub const SLASH_COMMANDS: &[SlashCommandSpec] = &[
         category: CommandCategory::Tools,
     },
     SlashCommandSpec {
+        name: "/frosty",
+        usage: "/frosty",
+        description: "Animated FrostyTerm & system info card",
+        category: CommandCategory::Tools,
+    },
+    SlashCommandSpec {
         name: "/help",
         usage: "/help",
         description: "List all / commands and shortcuts",
@@ -314,6 +320,7 @@ pub enum ParsedSlashCommand {
     Bookmark,
     Export(Option<String>),
     Sys,
+    Frosty,
     Help,
     Unknown(String),
 }
@@ -362,6 +369,7 @@ pub fn parse_slash_command(raw: &str) -> ParsedSlashCommand {
         "/bookmark" => ParsedSlashCommand::Bookmark,
         "/export" => ParsedSlashCommand::Export(arg),
         "/sys" => ParsedSlashCommand::Sys,
+        "/frosty" => ParsedSlashCommand::Frosty,
         "/help" => ParsedSlashCommand::Help,
         _ => ParsedSlashCommand::Unknown(trimmed.to_string()),
     }
@@ -396,6 +404,11 @@ mod tests {
         let split_items = matching_autocomplete("/split v");
         assert_eq!(split_items.len(), 1);
         assert_eq!(split_items[0].insert_text, "/split v");
+
+        let frosty_items = matching_autocomplete("/fr");
+        assert_eq!(frosty_items.len(), 1);
+        assert_eq!(frosty_items[0].insert_text, "/frosty");
+        assert!(frosty_items[0].auto_execute);
     }
 
     #[test]
@@ -404,6 +417,7 @@ mod tests {
         assert_eq!(parse_slash_command("/opacity 75"), ParsedSlashCommand::Opacity(Some(75)));
         assert_eq!(parse_slash_command("/rename dev"), ParsedSlashCommand::Rename(Some("dev".into())));
         assert_eq!(parse_slash_command("/max"), ParsedSlashCommand::Max);
+        assert_eq!(parse_slash_command("/frosty"), ParsedSlashCommand::Frosty);
     }
 }
 

@@ -40,6 +40,18 @@ fn default_true() -> bool {
     true
 }
 
+fn default_blur_strength() -> f32 {
+    0.65
+}
+
+fn default_refraction_strength() -> f32 {
+    0.45
+}
+
+fn default_blur_refresh_hz() -> u32 {
+    30
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -52,6 +64,14 @@ pub struct Config {
     pub opacity: f32,
     pub glass_grain: bool,
     pub grain_intensity: f32,
+    #[serde(default)]
+    pub bg_blur_refraction: bool,
+    #[serde(default = "default_blur_strength")]
+    pub blur_strength: f32,
+    #[serde(default = "default_refraction_strength")]
+    pub refraction_strength: f32,
+    #[serde(default = "default_blur_refresh_hz")]
+    pub blur_refresh_hz: u32,
     pub gradient_angle: f32,
     pub gradient_intensity: f32,
 
@@ -88,6 +108,8 @@ pub struct Config {
     pub editor_command: String,
     pub scrollback_lines: usize,
     pub x11_compositor_blur: bool,
+    #[serde(default)]
+    pub macos_liquid_glass: bool,
 
     pub palette: [[u8; 3]; 16],
 }
@@ -105,6 +127,10 @@ impl Default for Config {
             opacity: 0.78,
             glass_grain: true,
             grain_intensity: 0.065,
+            bg_blur_refraction: false,
+            blur_strength: default_blur_strength(),
+            refraction_strength: default_refraction_strength(),
+            blur_refresh_hz: default_blur_refresh_hz(),
             gradient_angle: 135.0,
             gradient_intensity: 0.30,
 
@@ -138,7 +164,8 @@ impl Default for Config {
             tab_bar_mode: TabBarMode::Auto,
             editor_command: String::new(),
             scrollback_lines: 10_000,
-            x11_compositor_blur: true,
+            x11_compositor_blur: false,
+            macos_liquid_glass: false,
 
             palette: preset.palette,
         }
@@ -620,6 +647,9 @@ impl Config {
     pub fn clamp_values(&mut self) {
         self.opacity = self.opacity.clamp(0.10, 1.0);
         self.grain_intensity = self.grain_intensity.clamp(0.0, 0.35);
+        self.blur_strength = self.blur_strength.clamp(0.0, 1.0);
+        self.refraction_strength = self.refraction_strength.clamp(0.0, 1.0);
+        self.blur_refresh_hz = self.blur_refresh_hz.clamp(5, 120);
         self.gradient_angle = self.gradient_angle.rem_euclid(360.0);
         self.gradient_intensity = self.gradient_intensity.clamp(0.0, 1.0);
         self.border_radius = self.border_radius.clamp(0.0, 48.0);
@@ -650,8 +680,21 @@ impl Config {
         }
     }
 
+    pub fn effective_blur_refraction(&self, is_snapped_or_tiled: bool) -> bool {
+        self.bg_blur_refraction && !(is_snapped_or_tiled && self.opaque_when_snapped)
+    }
+
     pub fn effective_x11_blur(&self, is_snapped_or_tiled: bool) -> bool {
-        self.x11_compositor_blur && !(is_snapped_or_tiled && self.opaque_when_snapped)
+        (self.bg_blur_refraction || self.x11_compositor_blur)
+            && !(is_snapped_or_tiled && self.opaque_when_snapped)
+    }
+
+    pub fn effective_macos_liquid_glass(&self, is_snapped_or_tiled: bool) -> bool {
+        self.macos_liquid_glass && !(is_snapped_or_tiled && self.opaque_when_snapped)
+    }
+
+    pub fn blur_refresh_interval(&self) -> std::time::Duration {
+        std::time::Duration::from_secs_f64(1.0 / self.blur_refresh_hz.clamp(5, 120) as f64)
     }
 }
 
@@ -692,9 +735,21 @@ mod tests {
         let mut cfg = Config::default();
         assert!(!cfg.show_command_timer, "command timer must be off by default");
         assert!(!cfg.setup_completed);
+        assert!(
+            !cfg.bg_blur_refraction,
+            "background blur & refraction must be opt-in (off by default)"
+        );
+        assert!(
+            !cfg.x11_compositor_blur,
+            "compositor blur must default to false"
+        );
+        assert!(
+            !cfg.macos_liquid_glass,
+            "macOS Liquid Glass must be opt-in (default false)"
+        );
         assert!(cfg.sharp_corners_when_snapped);
         assert!(cfg.opaque_when_snapped);
-        assert_eq!(display_version(), "0.01.000");
+        assert_eq!(display_version(), "0.02.000");
         assert_eq!(format_display_version("0.3.0"), "0.03.000");
 
         let preset = ThemePreset::by_name("tokyo").expect("tokyo theme exists");
@@ -705,13 +760,51 @@ mod tests {
         let decoded: Config = toml::from_str(&toml_str).unwrap();
         assert_eq!(decoded.theme_name, "Tokyo Night");
         assert_eq!(decoded.accent_color, preset.accent);
+        assert!(!decoded.bg_blur_refraction);
+        assert!(!decoded.x11_compositor_blur);
+        assert!(!decoded.macos_liquid_glass);
 
-        // Existing config.toml files without snap fields must default both toggles to true.
+        // Explicit opt-in roundtrip for macos_liquid_glass
+        cfg.macos_liquid_glass = true;
+        let roundtrip_lg: Config =
+            toml::from_str(&toml::to_string_pretty(&cfg).unwrap()).unwrap();
+        assert!(roundtrip_lg.macos_liquid_glass);
+        assert!(roundtrip_lg.effective_macos_liquid_glass(false));
+        assert!(!roundtrip_lg.effective_macos_liquid_glass(true));
+
+        // Existing config.toml files without snap/blur fields must preserve defaults safely.
         let legacy: Config = toml::from_str("border_radius = 18.0\nopacity = 0.72\n").unwrap();
         assert!(legacy.sharp_corners_when_snapped);
         assert!(legacy.opaque_when_snapped);
+        assert!(!legacy.bg_blur_refraction);
+        assert!(!legacy.x11_compositor_blur);
+        assert!(!legacy.macos_liquid_glass);
+        assert_eq!(legacy.blur_refresh_hz, 30);
         assert!((legacy.border_radius - 18.0).abs() < f32::EPSILON);
         assert!((legacy.opacity - 0.72).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn blur_refresh_hz_defaults_clamps_and_roundtrips() {
+        let mut cfg = Config::default();
+        assert_eq!(cfg.blur_refresh_hz, 30);
+
+        cfg.blur_refresh_hz = 1;
+        cfg.clamp_values();
+        assert_eq!(cfg.blur_refresh_hz, 5);
+
+        cfg.blur_refresh_hz = 240;
+        cfg.clamp_values();
+        assert_eq!(cfg.blur_refresh_hz, 120);
+
+        cfg.blur_refresh_hz = 60;
+        let encoded = toml::to_string_pretty(&cfg).unwrap();
+        let decoded: Config = toml::from_str(&encoded).unwrap();
+        assert_eq!(decoded.blur_refresh_hz, 60);
+        assert_eq!(
+            decoded.blur_refresh_interval(),
+            std::time::Duration::from_secs_f64(1.0 / 60.0)
+        );
     }
 
     #[test]

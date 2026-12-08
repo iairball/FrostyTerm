@@ -8,11 +8,12 @@ use crate::render::{
     GpuContext, QuadInstance, WindowRenderer, extract_viewport_line_and_osc8,
     pane_cursor_viewport_pos, viewport_point_from_pixels,
 };
-use crate::system;
+use crate::system::{self, frosty_fetch::FrostyInfo};
 use crate::system::keyring::{self, SshCatalog};
+use crate::system::macos_glass::{AppliedMacOsGlassState, sync_macos_liquid_glass};
 use crate::system::sysinfo_snap::{SysMonitor, format_ansi_snapshot};
 use crate::system::x11_wayland::{
-    DisplayServer, apply_window_compositor_hints, detect_window_snapped_or_tiled,
+    BackdropCapture, DisplayServer, apply_window_compositor_hints, detect_window_snapped_or_tiled,
 };
 use crate::terminal::links::{DetectedLink, LinkTarget, find_link_at};
 use crate::terminal::{
@@ -80,6 +81,13 @@ struct TerminalWindow {
     last_caret_blink_redraw: Instant,
     applied_config_version: u64,
     next_egui_repaint: Option<Instant>,
+    backdrop_dirty: bool,
+    backdrop_last_capture: Instant,
+    backdrop_settle_at: Option<Instant>,
+    backdrop_last_uv_update: Instant,
+    backdrop_next_redraw: Option<Instant>,
+    window_pos_px: (i32, i32),
+    last_macos_glass_state: Option<AppliedMacOsGlassState>,
 }
 
 struct ResizeOverlayWindow {
@@ -109,6 +117,7 @@ pub struct App {
     resize_overlay: Option<ResizeOverlayWindow>,
     pending_event_loop_actions: Vec<(WindowId, UiAction)>,
     default_term_rx: Option<mpsc::Receiver<(WindowId, system::DefaultTerminalResult)>>,
+    clipboard: Option<arboard::Clipboard>,
     config_version: u64,
     last_session_save: Instant,
 }
@@ -130,6 +139,7 @@ impl App {
             resize_overlay: None,
             pending_event_loop_actions: Vec::new(),
             default_term_rx: None,
+            clipboard: arboard::Clipboard::new().ok(),
             config_version: 1,
             last_session_save: Instant::now(),
         }
@@ -157,9 +167,17 @@ impl App {
         let window = Arc::new(window);
         let display_server = DisplayServer::detect(&window);
         let is_snapped_or_tiled = detect_window_snapped_or_tiled(&window, display_server);
-        if display_server == DisplayServer::X11 {
-            apply_window_compositor_hints(&window, self.cfg.effective_x11_blur(is_snapped_or_tiled));
-        }
+        let mut last_macos_glass_state = None;
+        let macos_glass_active = sync_macos_liquid_glass(
+            &window,
+            &self.cfg,
+            is_snapped_or_tiled,
+            &mut last_macos_glass_state,
+        );
+        apply_window_compositor_hints(
+            &window,
+            !macos_glass_active && self.cfg.effective_x11_blur(is_snapped_or_tiled),
+        );
 
         let renderer = if let Some(gpu) = &self.gpu {
             match WindowRenderer::new(gpu, window.clone()) {
@@ -197,6 +215,11 @@ impl App {
             None,
         );
 
+        let window_pos_px = window
+            .inner_position()
+            .map(|p| (p.x, p.y))
+            .unwrap_or((0, 0));
+
         let mut tw = TerminalWindow {
             window: window.clone(),
             renderer,
@@ -226,6 +249,14 @@ impl App {
             last_caret_blink_redraw: Instant::now(),
             applied_config_version: self.config_version,
             next_egui_repaint: None,
+            backdrop_dirty: display_server == DisplayServer::X11
+                && self.cfg.effective_blur_refraction(is_snapped_or_tiled),
+            backdrop_last_capture: Instant::now() - Duration::from_secs(10),
+            backdrop_settle_at: None,
+            backdrop_last_uv_update: Instant::now() - Duration::from_secs(10),
+            backdrop_next_redraw: None,
+            window_pos_px,
+            last_macos_glass_state,
         };
 
         if restore_from_session
@@ -409,6 +440,18 @@ impl ApplicationHandler for App {
                 if changed {
                     had_activity = true;
                 }
+                if pane.has_frosty_view() {
+                    if pane.exited || !pane.is_alt_screen() {
+                        pane.frosty_view = None;
+                    } else if pane.advance_frosty_view(now) {
+                        had_activity = true;
+                    }
+                    if let Some(next_at) = pane.next_frosty_frame_at() {
+                        next_wake = Some(
+                            next_wake.map_or(next_at, |cur| cur.min(next_at)),
+                        );
+                    }
+                }
                 if let Some(msg) = toast_msg {
                     tw.ui.show_toast(msg);
                     had_activity = true;
@@ -441,19 +484,38 @@ impl ApplicationHandler for App {
                 }
             }
 
+            if let Some(settle_at) = tw.backdrop_settle_at {
+                if now >= settle_at {
+                    tw.backdrop_settle_at = None;
+                    if tw.needs_backdrop_recapture() {
+                        tw.backdrop_dirty = true;
+                        had_activity = true;
+                    }
+                } else {
+                    next_wake = Some(next_wake.map_or(settle_at, |cur| cur.min(settle_at)));
+                }
+            }
+
+            if let Some(uv_redraw_at) = tw.backdrop_next_redraw {
+                if now >= uv_redraw_at {
+                    tw.backdrop_next_redraw = None;
+                    tw.backdrop_last_uv_update = now;
+                    had_activity = true;
+                } else {
+                    next_wake = Some(next_wake.map_or(uv_redraw_at, |cur| cur.min(uv_redraw_at)));
+                }
+            }
+
             if tw.tabs.is_empty() {
                 to_close.push(wid);
             } else {
-                if tw.last_snap_check.elapsed() >= Duration::from_millis(250)
-                    && tw.refresh_snap_state(&self.cfg, None)
-                {
-                    had_activity = true;
-                }
                 let caret_animating = tw
                     .active_pane()
                     .is_some_and(|p| p.last_caret_move.elapsed() < Duration::from_millis(450));
-                let caret_blinking =
-                    self.cfg.caret_blink && tw.focused && !tw.ui.modal.is_open();
+                let caret_blinking = self.cfg.caret_blink
+                    && tw.focused
+                    && !tw.ui.modal.is_open()
+                    && !tw.active_pane().is_some_and(|p| p.has_frosty_view());
                 let blink_due = caret_blinking
                     && now.duration_since(tw.last_caret_blink_redraw) >= Duration::from_millis(33);
                 if blink_due {
@@ -593,11 +655,17 @@ impl ApplicationHandler for App {
             }
             WindowEvent::Focused(f) => {
                 tw.focused = f;
+                let _ = tw.egui_state.on_window_event(&tw.window, &event);
+                if !f {
+                    tw.modifiers = ModifiersState::empty();
+                }
+                let _ = tw.refresh_snap_state(&self.cfg, None);
                 tw.window.request_redraw();
                 return;
             }
             WindowEvent::ModifiersChanged(mods) => {
                 tw.modifiers = mods.state();
+                let _ = tw.egui_state.on_window_event(&tw.window, &event);
                 tw.update_hovered_link(&self.cfg, self.gpu.as_mut().unwrap());
                 tw.window.request_redraw();
                 return;
@@ -606,12 +674,42 @@ impl ApplicationHandler for App {
                 if let Some(gpu) = &self.gpu {
                     tw.renderer.resize(&gpu.device, size.width, size.height);
                 }
+                if let Ok(p) = tw.window.inner_position() {
+                    tw.window_pos_px = (p.x, p.y);
+                }
+                for pane in tw.panes.values_mut() {
+                    pane.update_frosty_window_size(size.width, size.height);
+                }
                 tw.refresh_snap_state(&self.cfg, None);
+                if tw.display_server == DisplayServer::X11
+                    && self.cfg.effective_blur_refraction(tw.is_snapped_or_tiled)
+                {
+                    tw.schedule_backdrop_recapture_if_needed(180);
+                }
                 tw.window.request_redraw();
                 return;
             }
-            WindowEvent::Moved(_) => {
-                if tw.refresh_snap_state(&self.cfg, None) {
+            WindowEvent::Moved(pos) => {
+                tw.window_pos_px = (pos.x, pos.y);
+                let mut redraw = if tw.last_snap_check.elapsed() >= Duration::from_millis(120) {
+                    tw.refresh_snap_state(&self.cfg, None)
+                } else {
+                    false
+                };
+                if tw.display_server == DisplayServer::X11
+                    && self.cfg.effective_blur_refraction(tw.is_snapped_or_tiled)
+                {
+                    tw.schedule_backdrop_recapture_if_needed(200);
+                    let interval = self.cfg.blur_refresh_interval();
+                    if tw.backdrop_last_uv_update.elapsed() >= interval {
+                        tw.backdrop_last_uv_update = Instant::now();
+                        tw.backdrop_next_redraw = None;
+                        redraw = true;
+                    } else if tw.backdrop_next_redraw.is_none() {
+                        tw.backdrop_next_redraw = Some(tw.backdrop_last_uv_update + interval);
+                    }
+                }
+                if redraw {
                     tw.window.request_redraw();
                 }
                 return;
@@ -642,8 +740,68 @@ impl ApplicationHandler for App {
 
         // Let egui observe pointer/UI events when modal open or clicking top bar / popups
         let modal_open = tw.ui.modal.is_open();
+        if modal_open
+            && let WindowEvent::KeyboardInput { event: key_ev, .. } = &event
+            && key_ev.state == ElementState::Pressed
+            && tw.modifiers.control_key()
+            && tw.modifiers.shift_key()
+            && !tw.modifiers.alt_key()
+            && !tw.modifiers.super_key()
+        {
+            match &key_ev.logical_key {
+                Key::Character(c) if c.eq_ignore_ascii_case("c") => {
+                    tw.egui_state.egui_input_mut().events.push(egui::Event::Copy);
+                    tw.window.request_redraw();
+                    return;
+                }
+                Key::Character(c) if c.eq_ignore_ascii_case("v") => {
+                    if let Some(txt) = read_clipboard_text(&mut self.clipboard) {
+                        let clean = txt.replace("\r\n", "\n");
+                        if !clean.is_empty() {
+                            tw.egui_state
+                                .egui_input_mut()
+                                .events
+                                .push(egui::Event::Paste(clean));
+                        }
+                    }
+                    tw.window.request_redraw();
+                    return;
+                }
+                _ => {}
+            }
+        }
+
+        let prev_egui_events = tw.egui_state.egui_input_mut().events.len();
         let egui_resp = tw.egui_state.on_window_event(&tw.window, &event);
         if modal_open {
+            if let WindowEvent::KeyboardInput { event: key_ev, .. } = &event
+                && key_ev.state == ElementState::Pressed
+                && !tw.modifiers.shift_key()
+                && !tw.modifiers.alt_key()
+                && matches!(&key_ev.logical_key, Key::Character(c) if c.eq_ignore_ascii_case("v"))
+            {
+                let cmd_paste = if cfg!(target_os = "macos") {
+                    tw.modifiers.super_key() && !tw.modifiers.control_key()
+                } else {
+                    tw.modifiers.control_key() && !tw.modifiers.super_key()
+                };
+                if cmd_paste {
+                    let pushed_paste = tw.egui_state.egui_input_mut().events[prev_egui_events..]
+                        .iter()
+                        .any(|e| matches!(e, egui::Event::Paste(_) | egui::Event::PasteImage(_)));
+                    if !pushed_paste
+                        && let Some(txt) = read_clipboard_text(&mut self.clipboard)
+                    {
+                        let clean = txt.replace("\r\n", "\n");
+                        if !clean.is_empty() {
+                            tw.egui_state
+                                .egui_input_mut()
+                                .events
+                                .push(egui::Event::Paste(clean));
+                        }
+                    }
+                }
+            }
             tw.window.request_redraw();
             return;
         }
@@ -837,9 +995,8 @@ impl ApplicationHandler for App {
                             pane.selecting = false;
                             if self.cfg.auto_copy_on_select
                                 && let Some(text) = pane.selected_text()
-                                && let Ok(mut cb) = arboard::Clipboard::new()
                             {
-                                let _ = cb.set_text(text);
+                                write_clipboard_text(&mut self.clipboard, &text);
                                 auto_copied = true;
                             }
                         }
@@ -849,8 +1006,7 @@ impl ApplicationHandler for App {
                     }
                 } else if button == MouseButton::Middle
                     && state == ElementState::Pressed
-                    && let Ok(mut cb) = arboard::Clipboard::new()
-                    && let Ok(txt) = cb.get_text()
+                    && let Some(txt) = read_clipboard_text(&mut self.clipboard)
                     && let Some(pane) = tw.active_pane_mut()
                 {
                     paste_to_pane(pane, &txt);
@@ -874,6 +1030,7 @@ impl ApplicationHandler for App {
                 let mut scrolled_display = false;
                 if lines != 0
                     && let Some(pane) = tw.active_pane_mut()
+                    && !pane.has_frosty_view()
                 {
                     if pane.term.mode().intersects(TermMode::MOUSE_MODE) {
                         let btn = if lines > 0 { 64 } else { 65 };
@@ -909,6 +1066,29 @@ impl ApplicationHandler for App {
                     return;
                 }
                 let mods = tw.modifiers;
+
+                // Intercept all keyboard input when full-pane /frosty view is open
+                if tw.active_pane().is_some_and(|p| p.has_frosty_view()) {
+                    let is_exit_key = (mods.control_key()
+                        && !mods.shift_key()
+                        && !mods.alt_key()
+                        && !mods.super_key()
+                        && (matches!(&event.logical_key, Key::Character(c) if c.eq_ignore_ascii_case("c"))
+                            || event.text.as_deref() == Some("\x03")))
+                        || (!mods.control_key()
+                            && !mods.alt_key()
+                            && !mods.super_key()
+                            && (matches!(event.logical_key, Key::Named(NamedKey::Escape))
+                                || matches!(&event.logical_key, Key::Character(c) if c.eq_ignore_ascii_case("q"))));
+
+                    if is_exit_key {
+                        if let Some(pane) = tw.active_pane_mut() {
+                            pane.close_frosty_view();
+                        }
+                        tw.window.request_redraw();
+                    }
+                    return;
+                }
 
                 // 1) Floating Keyring Password Prompt handling
                 if let Some(pw_prompt) = tw.active_pane().and_then(|p| p.password_prompt.clone()) {
@@ -950,6 +1130,18 @@ impl ApplicationHandler for App {
                         let items = matching_autocomplete(&buf);
 
                         match &event.logical_key {
+                            Key::Character(c)
+                                if mods.control_key()
+                                    && !mods.alt_key()
+                                    && !mods.super_key()
+                                    && !mods.shift_key()
+                                    && c.eq_ignore_ascii_case("c") =>
+                            {
+                                // `take()` already cleared `pane.slash_buf`; dismiss cleanly without forwarding buffered text.
+                                pane.slash_selected_idx = 0;
+                                tw.window.request_redraw();
+                                return;
+                            }
                             Key::Named(NamedKey::Escape) => {
                                 // Dismiss popup and pass accumulated input straight to shell normally
                                 pane.pty.write_bytes(buf.as_bytes());
@@ -1039,6 +1231,7 @@ impl ApplicationHandler for App {
                             _ => {
                                 if !mods.control_key()
                                     && !mods.alt_key()
+                                    && !mods.super_key()
                                     && let Some(txt) = event.text.as_deref()
                                     && !txt.is_empty()
                                 {
@@ -1071,17 +1264,15 @@ impl ApplicationHandler for App {
                             Key::Character(c) if c.eq_ignore_ascii_case("c") => {
                                 if let Some(pane) = tw.active_pane_mut()
                                     && let Some(text) = pane.selected_text()
-                                    && let Ok(mut cb) = arboard::Clipboard::new()
                                 {
-                                    let _ = cb.set_text(text);
+                                    write_clipboard_text(&mut self.clipboard, &text);
                                     pane.clear_selection();
                                     tw.ui.show_toast("Copied to clipboard.");
                                 }
                                 return;
                             }
                             Key::Character(c) if c.eq_ignore_ascii_case("v") => {
-                                if let Ok(mut cb) = arboard::Clipboard::new()
-                                    && let Ok(txt) = cb.get_text()
+                                if let Some(txt) = read_clipboard_text(&mut self.clipboard)
                                     && let Some(pane) = tw.active_pane_mut()
                                 {
                                     paste_to_pane(pane, &txt);
@@ -1104,17 +1295,15 @@ impl ApplicationHandler for App {
                             Key::Character(c) if c.eq_ignore_ascii_case("c") => {
                                 if let Some(pane) = tw.active_pane_mut()
                                     && let Some(text) = pane.selected_text()
-                                    && let Ok(mut cb) = arboard::Clipboard::new()
                                 {
-                                    let _ = cb.set_text(text);
+                                    write_clipboard_text(&mut self.clipboard, &text);
                                     pane.clear_selection();
                                     tw.ui.show_toast("Copied to clipboard.");
                                 }
                                 return;
                             }
                             Key::Character(c) if c.eq_ignore_ascii_case("v") => {
-                                if let Ok(mut cb) = arboard::Clipboard::new()
-                                    && let Ok(txt) = cb.get_text()
+                                if let Some(txt) = read_clipboard_text(&mut self.clipboard)
                                     && let Some(pane) = tw.active_pane_mut()
                                 {
                                     paste_to_pane(pane, &txt);
@@ -1156,9 +1345,7 @@ impl ApplicationHandler for App {
                     {
                         if let Some(pane) = tw.active_pane_mut() {
                             if let Some(text) = pane.selected_text() {
-                                if let Ok(mut cb) = arboard::Clipboard::new() {
-                                    let _ = cb.set_text(text);
-                                }
+                                write_clipboard_text(&mut self.clipboard, &text);
                                 pane.clear_selection();
                                 tw.ui.show_toast("Copied selection.");
                                 tw.window.request_redraw();
@@ -1216,6 +1403,7 @@ impl ApplicationHandler for App {
                         return;
                     } else if !mods.control_key()
                         && !mods.alt_key()
+                        && !mods.super_key()
                         && (event.text.as_deref() == Some("/")
                             || matches!(&event.logical_key, Key::Character(s) if s.as_str() == "/"))
                         && tw.active_pane().is_some_and(|p| p.is_at_empty_prompt())
@@ -1241,7 +1429,7 @@ impl ApplicationHandler for App {
                             pane.clear_selection();
 
                             // Track typed prompt buffer for "/" safety & command history
-                            if !pane.is_alt_screen() && !pane.pty.is_foreground_busy() {
+                            if pane.can_track_prompt() {
                                 if bytes == b"\r" || bytes == b"\n" {
                                     let cmd_line = pane.typed_line.clone();
                                     if !cmd_line.trim().is_empty() {
@@ -1346,6 +1534,7 @@ impl App {
             tw.applied_config_version = self.config_version;
         }
         let style_before = (self.cfg.bg_color, self.cfg.accent_color, self.cfg.fg_color);
+        let window_radius = self.cfg.effective_border_radius(tw.is_snapped_or_tiled);
         let raw_input = tw.egui_state.take_egui_input(&tw.window);
         let mut actions = Vec::new();
         let full_output = tw.egui_ctx.run_pass(raw_input, |ctx| {
@@ -1358,6 +1547,7 @@ impl App {
                 &tw.panes,
                 active_pane_id,
                 tw.is_pinned,
+                window_radius,
                 cursor_pos_logical,
                 &mut self.ssh_catalog,
                 &mut self.bookmarks,
@@ -1371,6 +1561,11 @@ impl App {
             tw.applied_config_version = self.config_version;
         }
 
+        for cmd in &full_output.platform_output.commands {
+            if let egui::OutputCommand::CopyText(text) = cmd {
+                write_clipboard_text(&mut self.clipboard, text);
+            }
+        }
         tw.egui_state
             .handle_platform_output(&tw.window, full_output.platform_output);
         let egui_primitives = tw
@@ -1383,14 +1578,45 @@ impl App {
             .as_ref()
             .map(|(id, l)| (*id, l));
 
+        if self.cfg.effective_blur_refraction(tw.is_snapped_or_tiled)
+            && tw.display_server == DisplayServer::X11
+        {
+            if tw.backdrop_dirty
+                && (tw.renderer.backdrop_size().is_none()
+                    || tw.backdrop_last_capture.elapsed() >= Duration::from_millis(150))
+            {
+                let force_recapture = tw.renderer.backdrop_size().is_none()
+                    || tw.backdrop_last_capture.elapsed() >= Duration::from_secs(5);
+                match system::x11_wayland::capture_x11_backdrop_region(
+                    &tw.window,
+                    tw.renderer.backdrop_origin(),
+                    force_recapture,
+                ) {
+                    BackdropCapture::Ready(cap) => {
+                        tw.renderer.upload_backdrop(gpu, &cap);
+                    }
+                    BackdropCapture::Unchanged => {}
+                    BackdropCapture::Unavailable => {
+                        tw.renderer.clear_backdrop(&gpu.device);
+                    }
+                }
+                tw.backdrop_dirty = false;
+                tw.backdrop_last_capture = Instant::now();
+            }
+        } else if tw.renderer.backdrop_size().is_some() {
+            tw.renderer.clear_backdrop(&gpu.device);
+        }
+
         tw.renderer.render_frame(
             gpu,
             &self.cfg,
             scale,
+            full_output.pixels_per_point,
             dt,
             time_secs,
             tw.focused,
             tw.is_snapped_or_tiled,
+            tw.window_pos_px,
             &panes_layout,
             &dividers,
             active_pane_id,
@@ -1524,27 +1750,8 @@ impl App {
             &prims,
             &screen_desc,
         );
-        {
-            let pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("resize_overlay_pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                        store: wgpu::StoreOp::Store,
-                    },
-                    depth_slice: None,
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            ov.renderer
-                .egui_renderer
-                .render(&mut pass.forget_lifetime(), &prims, &screen_desc);
-        }
+        ov.renderer
+            .render_egui_overlay(&mut encoder, &view, &prims, &screen_desc, true);
         gpu.queue
             .submit(user_cmds.into_iter().chain(std::iter::once(encoder.finish())));
         gpu.queue.present(frame);
@@ -1602,6 +1809,9 @@ impl App {
         match action {
             UiAction::SaveConfig => {
                 self.config_version = self.config_version.wrapping_add(1);
+                for w in self.windows.values_mut() {
+                    w.sync_macos_glass_only(&self.cfg);
+                }
                 if let Err(e) = self.save_active_config()
                     && let Some(tw) = self.windows.get_mut(&wid)
                 {
@@ -1824,6 +2034,21 @@ impl App {
                     tw.ui.modal = ActiveModal::None;
                 }
             }
+            UiAction::RenameActiveTab(name) => {
+                if let Some(tw) = self.windows.get_mut(&wid)
+                    && let Some(tab) = tw.tabs.get_mut(tw.active_tab_idx)
+                {
+                    let trimmed = name.trim();
+                    if trimmed.is_empty() {
+                        tab.custom_title = None;
+                        tw.ui.show_toast("Tab title reset to automatic".to_string());
+                    } else {
+                        let next = trimmed.to_string();
+                        tab.custom_title = Some(next.clone());
+                        tw.ui.show_toast(format!("Tab renamed to '{next}'"));
+                    }
+                }
+            }
             UiAction::ShowToast(msg) => {
                 if let Some(tw) = self.windows.get_mut(&wid) {
                     tw.ui.show_toast(msg);
@@ -1996,6 +2221,9 @@ impl App {
                     if let Some(preset) = ThemePreset::by_name(&name) {
                         self.cfg.apply_theme(&preset);
                         self.config_version = self.config_version.wrapping_add(1);
+                        for w in self.windows.values_mut() {
+                            w.sync_macos_glass_only(&self.cfg);
+                        }
                         let _ = self.save_active_config();
                         if let Some(tw) = self.windows.get_mut(&wid) {
                             tw.ui.show_toast(format!("Theme: {}", preset.name));
@@ -2015,6 +2243,9 @@ impl App {
                     let clamped = pct.clamp(10, 100);
                     self.cfg.opacity = clamped as f32 / 100.0;
                     self.config_version = self.config_version.wrapping_add(1);
+                    for w in self.windows.values_mut() {
+                        w.sync_macos_glass_only(&self.cfg);
+                    }
                     let _ = self.save_active_config();
                     if let Some(tw) = self.windows.get_mut(&wid) {
                         tw.ui.show_toast(format!("Opacity set to {clamped}%"));
@@ -2099,6 +2330,53 @@ impl App {
                     }
                 }
             }
+            ParsedSlashCommand::Frosty => {
+                if self
+                    .windows
+                    .get(&wid)
+                    .and_then(|tw| tw.active_pane())
+                    .is_some_and(|p| p.is_alt_screen() && !p.has_frosty_view())
+                {
+                    if let Some(tw) = self.windows.get_mut(&wid) {
+                        tw.ui
+                            .show_toast("Exit full-screen TUI app before running /frosty");
+                    }
+                    return;
+                }
+                let Some(mon) = self.sys_monitor.as_mut() else {
+                    return;
+                };
+                let snap = mon.snapshot();
+                let app_uptime_secs = self.start_time.elapsed().as_secs();
+                if let Some(tw) = self.windows.get_mut(&wid) {
+                    let display_server = tw.display_server.label().to_string();
+                    let win_size = tw.window.inner_size();
+                    let scale = tw.window.scale_factor() as f32;
+                    let (pad, top_tab_extra) =
+                        window_chrome_padding(&self.cfg, tw.tabs.len(), scale);
+                    let chrome_padding_px = (
+                        (pad * 2.0).round() as u32,
+                        (pad * 2.0 + top_tab_extra).round() as u32,
+                    );
+                    let tab_count = tw.tabs.len();
+                    let pane_count = tw.panes.len();
+                    if let Some(pane) = tw.active_pane_mut() {
+                        let shell_name = pane.pty.shell_label();
+                        let info = FrostyInfo::from_snapshot(
+                            snap,
+                            &self.cfg,
+                            &display_server,
+                            (win_size.width, win_size.height),
+                            shell_name,
+                            tab_count,
+                            pane_count,
+                            app_uptime_secs,
+                            chrome_padding_px,
+                        );
+                        pane.open_frosty_view(info);
+                    }
+                }
+            }
             ParsedSlashCommand::Help => {
                 if let Some(tw) = self.windows.get_mut(&wid) {
                     tw.ui.modal = ActiveModal::Help;
@@ -2144,12 +2422,50 @@ impl TerminalWindow {
         self.panes.get_mut(&pid)
     }
 
-    fn sync_x11_blur(&self, cfg: &Config) {
-        if self.display_server == DisplayServer::X11 {
-            apply_window_compositor_hints(
-                &self.window,
-                cfg.effective_x11_blur(self.is_snapped_or_tiled),
-            );
+    fn sync_macos_glass_only(&mut self, cfg: &Config) -> bool {
+        sync_macos_liquid_glass(
+            &self.window,
+            cfg,
+            self.is_snapped_or_tiled,
+            &mut self.last_macos_glass_state,
+        )
+    }
+
+    fn sync_x11_blur(&mut self, cfg: &Config) {
+        let macos_glass_active = self.sync_macos_glass_only(cfg);
+        apply_window_compositor_hints(
+            &self.window,
+            !macos_glass_active && cfg.effective_x11_blur(self.is_snapped_or_tiled),
+        );
+        if self.display_server == DisplayServer::X11
+            && cfg.effective_blur_refraction(self.is_snapped_or_tiled)
+        {
+            self.backdrop_dirty = true;
+            self.backdrop_settle_at = Some(Instant::now() + Duration::from_millis(80));
+        } else {
+            self.backdrop_dirty = false;
+            self.backdrop_settle_at = None;
+        }
+    }
+
+    fn needs_backdrop_recapture(&self) -> bool {
+        let Some((orig_x, orig_y, orig_w, orig_h, _)) = self.renderer.backdrop_origin() else {
+            return true;
+        };
+        if self.backdrop_last_capture.elapsed() >= Duration::from_secs(5) {
+            return true;
+        }
+        self.window.current_monitor().is_some_and(|mon| {
+            let pos = mon.position();
+            let sz = mon.size();
+            (pos.x, pos.y, sz.width.max(1), sz.height.max(1)) != (orig_x, orig_y, orig_w, orig_h)
+        })
+    }
+
+    fn schedule_backdrop_recapture_if_needed(&mut self, settle_ms: u64) {
+        if self.needs_backdrop_recapture() {
+            self.backdrop_dirty = true;
+            self.backdrop_settle_at = Some(Instant::now() + Duration::from_millis(settle_ms));
         }
     }
 
@@ -2172,14 +2488,7 @@ impl TerminalWindow {
         let w = sz.width.max(1) as f32;
         let h = sz.height.max(1) as f32;
 
-        let pad = ((cfg.inner_padding + cfg.inset_outline_offset + cfg.inset_outline_thickness)
-            * scale)
-            .round();
-        let top_tab_extra = if is_tab_bar_visible(cfg, self.tabs.len()) {
-            (TAB_BAR_HEIGHT_LOGICAL * scale).round()
-        } else {
-            0.0
-        };
+        let (pad, top_tab_extra) = window_chrome_padding(cfg, self.tabs.len(), scale);
         let top = (pad + top_tab_extra).min(h - 20.0);
         RectPx {
             x: pad,
@@ -2384,7 +2693,10 @@ impl TerminalWindow {
             {
                 let (chars, osc8) = extract_viewport_line_and_osc8(pane, row, col);
                 let cwd = pane.current_cwd();
-                if let Some(link) = find_link_at(&chars, row, col, cwd.as_deref(), osc8.as_deref())
+                let osc8_ref = osc8
+                    .as_ref()
+                    .map(|(uri, start, end)| (uri.as_str(), *start, *end));
+                if let Some(link) = find_link_at(&chars, row, col, cwd.as_deref(), osc8_ref)
                 {
                     self.hovered_link = Some((pid, link));
                 }
@@ -2528,7 +2840,43 @@ fn is_link_modifier(mods: ModifiersState) -> bool {
     }
 }
 
+fn window_chrome_padding(cfg: &Config, tab_count: usize, scale: f32) -> (f32, f32) {
+    let pad = ((cfg.inner_padding + cfg.inset_outline_offset + cfg.inset_outline_thickness)
+        * scale)
+        .round();
+    let top_tab_extra = if is_tab_bar_visible(cfg, tab_count) {
+        (TAB_BAR_HEIGHT_LOGICAL * scale).round()
+    } else {
+        0.0
+    };
+    (pad, top_tab_extra)
+}
+
+fn read_clipboard_text(slot: &mut Option<arboard::Clipboard>) -> Option<String> {
+    if slot.is_none() {
+        *slot = arboard::Clipboard::new().ok();
+    }
+    if let Some(cb) = slot.as_mut()
+        && let Ok(txt) = cb.get_text()
+    {
+        return Some(txt);
+    }
+    arboard::Clipboard::new().ok().and_then(|mut cb| cb.get_text().ok())
+}
+
+fn write_clipboard_text(slot: &mut Option<arboard::Clipboard>, text: &str) {
+    if slot.is_none() {
+        *slot = arboard::Clipboard::new().ok();
+    }
+    if let Some(cb) = slot.as_mut() {
+        let _ = cb.set_text(text.to_string());
+    }
+}
+
 fn paste_to_pane(pane: &mut Pane, text: &str) {
+    if pane.has_frosty_view() {
+        return;
+    }
     let bracketed = pane.term.mode().contains(TermMode::BRACKETED_PASTE);
     if bracketed {
         pane.pty.write_bytes(b"\x1b[200~");
@@ -2537,7 +2885,7 @@ fn paste_to_pane(pane: &mut Pane, text: &str) {
     if bracketed {
         pane.pty.write_bytes(b"\x1b[201~");
     }
-    if !pane.is_alt_screen() && !pane.pty.is_foreground_busy() && !text.contains('\n') {
+    if pane.can_track_prompt() && !text.contains('\n') {
         pane.typed_line.push_str(text);
     }
 }
@@ -2547,6 +2895,18 @@ fn key_event_to_ansi_bytes(
     mods: ModifiersState,
     app_cursor: bool,
 ) -> Option<Vec<u8>> {
+    key_inputs_to_ansi_bytes(&event.logical_key, event.text.as_deref(), mods, app_cursor)
+}
+
+fn key_inputs_to_ansi_bytes(
+    logical_key: &Key,
+    text: Option<&str>,
+    mods: ModifiersState,
+    app_cursor: bool,
+) -> Option<Vec<u8>> {
+    if mods.super_key() {
+        return None;
+    }
     let ctrl = mods.control_key();
     let alt = mods.alt_key();
     let shift = mods.shift_key();
@@ -2554,7 +2914,7 @@ fn key_event_to_ansi_bytes(
     // Modified Ctrl+Letter -> 0x01..0x1A
     if ctrl
         && !alt
-        && let Key::Character(s) = &event.logical_key
+        && let Key::Character(s) = logical_key
         && let Some(ch) = s.chars().next()
         && ch.is_ascii()
     {
@@ -2573,10 +2933,10 @@ fn key_event_to_ansi_bytes(
         return Some(vec![byte]);
     }
 
-    match &event.logical_key {
+    match logical_key {
         Key::Named(named) => named_key_to_ansi_bytes(*named, ctrl, alt, shift, app_cursor),
         Key::Character(_) => {
-            let txt = event.text.as_deref()?;
+            let txt = text?;
             if txt.is_empty() {
                 return None;
             }
@@ -2719,6 +3079,37 @@ mod app_tests {
         assert_eq!(
             named_key_to_ansi_bytes(NamedKey::Tab, false, false, true, false),
             Some(b"\x1b[Z".to_vec())
+        );
+    }
+
+    #[test]
+    fn super_modifier_never_emits_pty_bytes() {
+        assert_eq!(
+            key_inputs_to_ansi_bytes(
+                &Key::Character("c".into()),
+                Some("c"),
+                ModifiersState::SUPER,
+                false,
+            ),
+            None
+        );
+        assert_eq!(
+            key_inputs_to_ansi_bytes(
+                &Key::Named(NamedKey::Enter),
+                None,
+                ModifiersState::SUPER | ModifiersState::SHIFT,
+                false,
+            ),
+            None
+        );
+        assert_eq!(
+            key_inputs_to_ansi_bytes(
+                &Key::Character("c".into()),
+                Some("c"),
+                ModifiersState::CONTROL,
+                false,
+            ),
+            Some(vec![0x03])
         );
     }
 }
