@@ -103,7 +103,7 @@ FrostyTerm combines a native `wgpu` + WGSL frosted-glass renderer with a fast VT
      ```
 2. Clone and run `./install.sh` (builds `--release` and installs to `~/.local/bin/frostyterm`):
    ```bash
-   git clone [https://github.com/iairball/FrostyTerm.git](https://github.com/iairball/FrostyTerm.git)
+   git clone https://github.com/iairball/FrostyTerm.git
    cd FrostyTerm
    ./install.sh
    ```
@@ -127,11 +127,11 @@ FrostyTerm combines a native `wgpu` + WGSL frosted-glass renderer with a fast VT
 1. Install Xcode Command Line Tools and [Rust](https://rustup.rs/):
    ```bash
    xcode-select --install
-   curl --proto '=https' --tlsv1.2 -sSf [https://sh.rustup.rs](https://sh.rustup.rs) | sh
+   curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
    ```
 2. Clone and build the release binary (`cargo build --release` produces `./target/release/frostyterm` directly if you don't need a `.app` bundle):
    ```bash
-   git clone [https://github.com/iairball/FrostyTerm.git](https://github.com/iairball/FrostyTerm.git)
+   git clone https://github.com/iairball/FrostyTerm.git
    cd FrostyTerm
    cargo build --release
    ./target/release/frostyterm
