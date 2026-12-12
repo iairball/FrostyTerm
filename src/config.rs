@@ -832,7 +832,11 @@ mod tests {
         );
         assert!(cfg.sharp_corners_when_snapped);
         assert!(cfg.opaque_when_snapped);
-        assert_eq!(display_version(), "0.02.000");
+        assert_eq!(
+            display_version(),
+            format_display_version(env!("CARGO_PKG_VERSION"))
+        );
+        assert_eq!(format_display_version("0.2.0"), "0.02.000");
         assert_eq!(format_display_version("0.3.0"), "0.03.000");
 
         let preset = ThemePreset::by_name("tokyo").expect("tokyo theme exists");
