@@ -156,6 +156,21 @@ pub fn draw(
                                                     });
                                                     actions.push(UiAction::CloseModal);
                                                 }
+                                                if pill_button(
+                                                    ui,
+                                                    "SFTP",
+                                                    ActionTone::Neutral,
+                                                    pal,
+                                                )
+                                                .clicked()
+                                                {
+                                                    let rdir = host.sftp_remote_dir.trim();
+                                                    actions.push(UiAction::OpenSftpBrowser {
+                                                        host_id: Some(host.id.clone()),
+                                                        remote_dir: (!rdir.is_empty())
+                                                            .then(|| rdir.to_string()),
+                                                    });
+                                                }
                                                 if pill_button(ui, "Del", ActionTone::Danger, pal)
                                                     .clicked()
                                                 {
@@ -209,6 +224,7 @@ pub fn draw(
                 );
                 ui.add_space(8.0);
 
+                let field_w = (ui.available_width() - 102.0).max(130.0);
                 egui::Grid::new("ssh_edit_grid")
                     .num_columns(2)
                     .spacing([10.0, 8.0])
@@ -220,7 +236,7 @@ pub fn draw(
                             egui::Id::unique("ssh_draft_label"),
                             &mut state.draft.label,
                             "e.g. Homelab Server",
-                            205.0,
+                            field_w,
                             false,
                             false,
                         );
@@ -233,7 +249,7 @@ pub fn draw(
                             egui::Id::unique("ssh_draft_host"),
                             &mut state.draft.host,
                             "192.168.1.50 or server.example.com",
-                            205.0,
+                            field_w,
                             true,
                             false,
                         );
@@ -246,7 +262,7 @@ pub fn draw(
                             egui::Id::unique("ssh_draft_user"),
                             &mut state.draft.user,
                             "username",
-                            205.0,
+                            field_w,
                             true,
                             false,
                         );
@@ -267,7 +283,7 @@ pub fn draw(
                             egui::Id::unique("ssh_draft_identity"),
                             &mut state.draft.identity_file,
                             "Optional ~/.ssh/id_ed25519",
-                            205.0,
+                            field_w,
                             true,
                             false,
                         );
@@ -284,7 +300,24 @@ pub fn draw(
                             egui::Id::unique("ssh_draft_extra"),
                             &mut state.draft.extra_args,
                             "e.g. -A -L 8080:localhost:80",
-                            205.0,
+                            field_w,
+                            true,
+                            false,
+                        );
+                        ui.end_row();
+
+                        ui.label(
+                            RichText::new("SFTP Dir")
+                                .size(12.0)
+                                .color(pal.text_muted),
+                        );
+                        styled_text_input(
+                            ui,
+                            pal,
+                            egui::Id::unique("ssh_draft_sftp_dir"),
+                            &mut state.draft.sftp_remote_dir,
+                            "Optional default remote SFTP path (e.g. /srv/app)",
+                            field_w,
                             true,
                             false,
                         );
@@ -305,7 +338,7 @@ pub fn draw(
                             } else {
                                 "Optional (stored in OS Keyring)"
                             },
-                            205.0,
+                            field_w,
                             false,
                             true,
                         );
@@ -346,6 +379,18 @@ pub fn draw(
                             target_hint: state.draft.display_target(),
                         });
                         actions.push(UiAction::CloseModal);
+                    }
+                    if !state.draft.host.trim().is_empty()
+                        && pill_button(ui, "SFTP Now", ActionTone::AccentOutline, pal).clicked()
+                    {
+                        save_ssh_draft(state, catalog, actions);
+                        if !state.draft.id.is_empty() {
+                            let rdir = state.draft.sftp_remote_dir.trim();
+                            actions.push(UiAction::OpenSftpBrowser {
+                                host_id: Some(state.draft.id.clone()),
+                                remote_dir: (!rdir.is_empty()).then(|| rdir.to_string()),
+                            });
+                        }
                     }
                 });
             });

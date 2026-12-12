@@ -1,5 +1,8 @@
+#[cfg(target_os = "linux")]
 use std::fs;
+#[cfg(target_os = "linux")]
 use std::path::Path;
+#[cfg(target_os = "linux")]
 use std::process::Command;
 use sysinfo::{CpuRefreshKind, MemoryRefreshKind, RefreshKind, System};
 
@@ -133,6 +136,7 @@ impl SysMonitor {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn read_gpu_stats(
     adapter_name: &str,
 ) -> (String, Option<f32>, Option<u64>, Option<u64>, Option<f32>) {
@@ -193,10 +197,24 @@ fn read_gpu_stats(
     (fallback, None, None, None, None)
 }
 
+#[cfg(not(target_os = "linux"))]
+fn read_gpu_stats(
+    adapter_name: &str,
+) -> (String, Option<f32>, Option<u64>, Option<u64>, Option<f32>) {
+    let fallback = if adapter_name.is_empty() {
+        "Integrated / Unknown GPU".to_string()
+    } else {
+        adapter_name.to_string()
+    };
+    (fallback, None, None, None, None)
+}
+
+#[cfg(target_os = "linux")]
 fn read_u64_file(path: &Path) -> Option<u64> {
     fs::read_to_string(path).ok()?.trim().parse::<u64>().ok()
 }
 
+#[cfg(target_os = "linux")]
 fn read_drm_temp(hwmon_dir: &Path) -> Option<f32> {
     let entries = fs::read_dir(hwmon_dir).ok()?;
     for entry in entries.flatten() {

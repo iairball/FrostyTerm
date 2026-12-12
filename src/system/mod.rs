@@ -1,6 +1,7 @@
 pub mod frosty_fetch;
 pub mod keyring;
 pub mod macos_glass;
+pub mod sftp_client;
 pub mod sysinfo_snap;
 pub mod x11_wayland;
 
@@ -10,6 +11,91 @@ use std::path::Path;
 #[cfg(target_os = "linux")]
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+
+pub const FROSTYTERM_LOGO_PNG: &[u8] = include_bytes!("../../assets/frostyterm-logo.png");
+
+/// Decodes the embedded `assets/frostyterm-logo.png` into straight RGBA8 pixels.
+pub fn decode_embedded_logo_rgba() -> Option<(u32, u32, Vec<u8>)> {
+    let img = image::load_from_memory_with_format(FROSTYTERM_LOGO_PNG, image::ImageFormat::Png)
+        .ok()?
+        .to_rgba8();
+    let (w, h) = img.dimensions();
+    if w == 0 || h == 0 {
+        return None;
+    }
+    Some((w, h, img.into_raw()))
+}
+
+/// Resamples straight-alpha RGBA8 pixels to `(dst_w, dst_h)` using Lanczos3 in premultiplied
+/// `f32` space so semi-transparent boundaries never accumulate dark halos from transparent black.
+pub fn resample_rgba_premultiplied(
+    src_w: u32,
+    src_h: u32,
+    src_rgba: &[u8],
+    dst_w: u32,
+    dst_h: u32,
+    output_premultiplied: bool,
+) -> Vec<u8> {
+    let dw = dst_w.max(1);
+    let dh = dst_h.max(1);
+    let expected = (src_w as usize)
+        .saturating_mul(src_h as usize)
+        .saturating_mul(4);
+    if src_w == 0 || src_h == 0 || src_rgba.len() < expected {
+        return vec![0u8; (dw as usize).saturating_mul(dh as usize).saturating_mul(4)];
+    }
+
+    let mut premul_f32 = Vec::with_capacity(expected);
+    for px in src_rgba[..expected].chunks_exact(4) {
+        let a = px[3] as f32 / 255.0;
+        premul_f32.push((px[0] as f32 / 255.0) * a);
+        premul_f32.push((px[1] as f32 / 255.0) * a);
+        premul_f32.push((px[2] as f32 / 255.0) * a);
+        premul_f32.push(a);
+    }
+
+    let resampled = if src_w == dw && src_h == dh {
+        premul_f32
+    } else if let Some(buf) = image::Rgba32FImage::from_raw(src_w, src_h, premul_f32) {
+        image::imageops::resize(&buf, dw, dh, image::imageops::FilterType::Lanczos3).into_raw()
+    } else {
+        return vec![0u8; (dw as usize) * (dh as usize) * 4];
+    };
+
+    let mut out = Vec::with_capacity((dw as usize) * (dh as usize) * 4);
+    for px in resampled.chunks_exact(4) {
+        let a = px[3].clamp(0.0, 1.0);
+        // Clamp negative/overshoot Lanczos3 ringing strictly within [0, a] to maintain valid premul.
+        let pr = px[0].clamp(0.0, a);
+        let pg = px[1].clamp(0.0, a);
+        let pb = px[2].clamp(0.0, a);
+        if output_premultiplied {
+            out.push((pr * 255.0).round() as u8);
+            out.push((pg * 255.0).round() as u8);
+            out.push((pb * 255.0).round() as u8);
+            out.push((a * 255.0).round() as u8);
+        } else if a > 1e-4 {
+            out.push(((pr / a) * 255.0).round().clamp(0.0, 255.0) as u8);
+            out.push(((pg / a) * 255.0).round().clamp(0.0, 255.0) as u8);
+            out.push(((pb / a) * 255.0).round().clamp(0.0, 255.0) as u8);
+            out.push((a * 255.0).round() as u8);
+        } else {
+            out.extend_from_slice(&[0, 0, 0, 0]);
+        }
+    }
+    out
+}
+
+pub fn shell_quote(arg: &str) -> String {
+    if !arg.is_empty()
+        && arg
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"@%_+=:,./-".contains(&b))
+    {
+        return arg.to_string();
+    }
+    format!("'{}'", arg.replace('\'', "'\\''"))
+}
 
 pub fn open_url(url: &str) {
     let opener = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
@@ -21,36 +107,32 @@ pub fn open_url(url: &str) {
         .spawn();
 }
 
+fn try_spawn_editor_cmd(spec: &str, path: &Path) -> bool {
+    let mut parts = spec.split_whitespace();
+    let Some(cmd) = parts.next() else {
+        return false;
+    };
+    let mut command = Command::new(cmd);
+    for arg in parts {
+        command.arg(arg);
+    }
+    command
+        .arg(path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .is_ok()
+}
+
 pub fn open_file_in_editor(path: &Path, editor_override: &str) {
-    let trimmed = editor_override.trim();
-    if !trimmed.is_empty() {
-        let mut parts = trimmed.split_whitespace();
-        if let Some(cmd) = parts.next() {
-            let mut command = Command::new(cmd);
-            for arg in parts {
-                command.arg(arg);
-            }
-            command
-                .arg(path)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null());
-            if command.spawn().is_ok() {
-                return;
-            }
-        }
+    if try_spawn_editor_cmd(editor_override, path) {
+        return;
     }
 
-    // Prefer VISUAL if it points to a graphical editor, otherwise xdg-open handles GUI default editor cleanly.
+    // Prefer VISUAL if it points to a graphical editor (supports args like `code --wait`).
     if let Ok(visual) = std::env::var("VISUAL")
-        && !visual.trim().is_empty()
-        && Command::new(visual.trim())
-            .arg(path)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .is_ok()
+        && try_spawn_editor_cmd(&visual, path)
     {
         return;
     }
@@ -135,13 +217,14 @@ pub fn set_as_default_terminal() -> DefaultTerminalResult {
          Exec={exec_field}\n\
          Terminal=false\n\
          Type=Application\n\
-         Icon=utilities-terminal\n\
+         Icon=frostyterm\n\
          Categories=System;TerminalEmulator;\n\
          StartupNotify=true\n\
          Keywords=shell;prompt;command;terminal;\n\
          X-TerminalArgExec=-e\n\
          X-TerminalArgDir=--working-directory=\n"
     );
+    install_linux_icons(&home, &mut details);
     match fs::create_dir_all(&apps_dir).and_then(|_| fs::write(&desktop_path, desktop_contents)) {
         Ok(()) => {
             let _ = Command::new("update-desktop-database")
@@ -289,4 +372,76 @@ fn bind_gnome_launch_terminal_shortcut() -> bool {
     }
 
     ok_term
+}
+
+#[cfg(target_os = "linux")]
+fn install_linux_icons(home: &str, details: &mut Vec<String>) {
+    let Some((src_w, src_h, src_rgba)) = decode_embedded_logo_rgba() else {
+        return;
+    };
+    let hicolor_dir = PathBuf::from(home).join(".local/share/icons/hicolor");
+    let mut installed_any = false;
+    for sz in [256u32, 512u32] {
+        let dir = hicolor_dir.join(format!("{sz}x{sz}/apps"));
+        let dst = dir.join("frostyterm.png");
+        let rgba = resample_rgba_premultiplied(src_w, src_h, &src_rgba, sz, sz, false);
+        if fs::create_dir_all(&dir).is_ok()
+            && let Some(img) = image::RgbaImage::from_raw(sz, sz, rgba)
+            && img.save(&dst).is_ok()
+        {
+            installed_any = true;
+            details.push(format!("Installed icon: {}", dst.display()));
+        }
+    }
+    if installed_any {
+        let _ = Command::new("gtk-update-icon-cache")
+            .args(["-f", "-t"])
+            .arg(&hicolor_dir)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn embedded_logo_decodes_with_valid_alpha_channel() {
+        let (w, h, rgba) = decode_embedded_logo_rgba().expect("embedded PNG should decode");
+        assert!(w > 0 && h > 0);
+        assert_eq!(rgba.len(), (w as usize) * (h as usize) * 4);
+        assert!(rgba.chunks_exact(4).any(|px| px[3] == 0));
+        assert!(rgba.chunks_exact(4).any(|px| px[3] > 200));
+    }
+
+    #[test]
+    fn premultiplied_resampling_preserves_clean_edges_without_dark_halos() {
+        // 4x4 synthetic sprite: right half solid bright ice-blue, left half transparent black
+        let mut src = vec![0u8; 4 * 4 * 4];
+        for y in 0..4 {
+            for x in 2..4 {
+                let idx = (y * 4 + x) * 4;
+                src[idx] = 200;
+                src[idx + 1] = 230;
+                src[idx + 2] = 255;
+                src[idx + 3] = 255;
+            }
+        }
+        let premul = resample_rgba_premultiplied(4, 4, &src, 2, 2, true);
+        for px in premul.chunks_exact(4) {
+            assert!(px[0] <= px[3] && px[1] <= px[3] && px[2] <= px[3]);
+        }
+
+        // In straight alpha output at boundary, semi-transparent pixel retains bright chromaticity
+        let straight = resample_rgba_premultiplied(4, 4, &src, 2, 2, false);
+        let semi = straight
+            .chunks_exact(4)
+            .find(|px| px[3] > 20 && px[3] < 245);
+        if let Some(px) = semi {
+            assert!(px[2] >= 240, "expected bright un-darkened blue channel, got {px:?}");
+            assert!(px[0] >= 180, "expected un-darkened red channel, got {px:?}");
+        }
+    }
 }

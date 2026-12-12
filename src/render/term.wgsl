@@ -82,10 +82,13 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         // Grayscale / alpha glyph mask stored in texture alpha (with subtle stem crispness for gamma-space target)
         let a = pow(s.a, 0.82) * in.color.a;
         rgba = vec4<f32>(in.color.rgb * a, a);
-    } else {
+    } else if in.mode == 2u {
         // RGBA image or color emoji (straight alpha -> premultiplied)
         let a = s.a * in.color.a;
         rgba = vec4<f32>(s.rgb * in.color.rgb * a, a);
+    } else {
+        // Premultiplied RGBA image (e.g. Frosty logo): texels already premultiplied during resize
+        rgba = vec4<f32>(s.rgb * in.color.rgb, s.a) * in.color.a;
     }
 
     return rgba * clip_mask;

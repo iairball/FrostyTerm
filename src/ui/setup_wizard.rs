@@ -334,35 +334,39 @@ fn draw_step_keyring(
 
             ui.horizontal(|ui| {
                 ui.label(RichText::new("sudo password").size(12.0).color(pal.text_muted));
-                styled_text_input(
-                    ui,
-                    pal,
-                    egui::Id::unique("wizard_sudo_pw"),
-                    &mut state.sudo_password_input,
-                    "Optional",
-                    220.0,
-                    false,
-                    true,
-                );
-                if pill_button(ui, "Save to Keyring", ActionTone::AccentOutline, pal).clicked() {
-                    if state.sudo_password_input.is_empty() {
-                        state.keyring_status_msg = Some("Enter a sudo password first.".to_string());
-                    } else {
-                        match keyring::set_sudo_password(&state.sudo_password_input) {
-                            Ok(()) => {
-                                state.sudo_password_input.zeroize();
-                                state.keyring_status_msg =
-                                    Some("Saved securely to OS Keyring.".to_string());
-                                actions.push(UiAction::ShowToast(
-                                    "sudo password saved to OS Keyring.".to_string(),
-                                ));
-                            }
-                            Err(e) => {
-                                state.keyring_status_msg = Some(format!("Keyring error: {e}"));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if pill_button(ui, "Save to Keyring", ActionTone::AccentOutline, pal).clicked()
+                    {
+                        if state.sudo_password_input.is_empty() {
+                            state.keyring_status_msg =
+                                Some("Enter a sudo password first.".to_string());
+                        } else {
+                            match keyring::set_sudo_password(&state.sudo_password_input) {
+                                Ok(()) => {
+                                    state.sudo_password_input.zeroize();
+                                    state.keyring_status_msg =
+                                        Some("Saved securely to OS Keyring.".to_string());
+                                    actions.push(UiAction::ShowToast(
+                                        "sudo password saved to OS Keyring.".to_string(),
+                                    ));
+                                }
+                                Err(e) => {
+                                    state.keyring_status_msg = Some(format!("Keyring error: {e}"));
+                                }
                             }
                         }
                     }
-                }
+                    styled_text_input(
+                        ui,
+                        pal,
+                        egui::Id::unique("wizard_sudo_pw"),
+                        &mut state.sudo_password_input,
+                        "Optional",
+                        f32::INFINITY,
+                        false,
+                        true,
+                    );
+                });
             });
         },
     );

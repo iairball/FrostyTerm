@@ -4,9 +4,10 @@ use crate::system::x11_wayland::DisplayServer;
 use crate::ui::overlays::expand_tilde;
 use crate::ui::setup_wizard::SetupWizardState;
 use crate::ui::{
-    ActionTone, ActiveModal, BadgeTone, UiAction, UiPalette, UiState, keycap_button,
-    modal_footer, modal_header, modal_shell, pill_button, pill_tab, section_card,
-    styled_text_input, toolbar_card,
+    ActionTone, ActiveModal, BadgeTone, UiAction, UiPalette, UiState,
+    is_macos_exclusive_available, is_x11_exclusive_available, keycap_button,
+    measure_pill_tab_width, modal_footer, modal_header, modal_shell, pill_button, pill_tab,
+    pill_tab_sized, platform_gated_ui, section_card, styled_text_input, toolbar_card,
 };
 use egui::{Color32, CornerRadius, Key, RichText, Stroke};
 use std::path::PathBuf;
@@ -82,19 +83,39 @@ pub fn draw(
             }
 
             toolbar_card(ui, pal, |ui| {
-                ui.horizontal(|ui| {
-                    for (tab, label) in [
-                        (ConfigTab::Appearance, "Themes & Glass"),
-                        (ConfigTab::Geometry, "Geometry & Effects"),
-                        (ConfigTab::FontAndCaret, "Fonts & Caret"),
-                        (ConfigTab::QualityOfLife, "QOL & Keyring"),
-                        (ConfigTab::ImportExport, "TOML & System"),
-                    ] {
-                        if pill_tab(ui, pal, state.active_tab == tab, label).clicked() {
-                            state.active_tab = tab;
+                let tabs = [
+                    (ConfigTab::Appearance, "Themes & Glass"),
+                    (ConfigTab::Geometry, "Geometry & Effects"),
+                    (ConfigTab::FontAndCaret, "Fonts & Caret"),
+                    (ConfigTab::QualityOfLife, "QOL & Keyring"),
+                    (ConfigTab::ImportExport, "TOML & System"),
+                ];
+                let gap = 6.0_f32;
+                let avail = ui.available_width();
+                let equal_slot_w = ((avail - gap * (tabs.len() as f32 - 1.0)) / tabs.len() as f32).max(40.0);
+                let max_nat = tabs
+                    .iter()
+                    .map(|(_, l)| measure_pill_tab_width(ui, l))
+                    .fold(0.0_f32, f32::max);
+                if equal_slot_w >= max_nat {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = gap;
+                        for (tab, label) in tabs {
+                            if pill_tab_sized(ui, pal, state.active_tab == tab, label, Some(equal_slot_w)).clicked() {
+                                state.active_tab = tab;
+                            }
                         }
-                    }
-                });
+                    });
+                } else {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = gap;
+                        for (tab, label) in tabs {
+                            if pill_tab(ui, pal, state.active_tab == tab, label).clicked() {
+                                state.active_tab = tab;
+                            }
+                        }
+                    });
+                }
             });
             ui.add_space(8.0);
 
@@ -263,98 +284,159 @@ fn draw_appearance_tab(
         }
 
         ui.add_space(4.0);
-        ui.horizontal_wrapped(|ui| {
-            if ui
-                .checkbox(&mut cfg.bg_blur_refraction, "Background Blur & Refraction")
-                .changed()
-            {
-                if !cfg.bg_blur_refraction {
-                    cfg.x11_compositor_blur = false;
-                }
-                *changed = true;
-                *need_blur_refresh = true;
-            }
-            ui.label(
-                RichText::new(
-                    "⚠ Experimental — don't use this yet; it WILL lag and only works with your desktop background.",
-                )
-                .size(11.0)
-                .color(pal.warning),
-            );
-        });
-        if cfg.bg_blur_refraction {
-            ui.indent("blur_refraction_sliders", |ui| {
-                let mut blur_pct = (cfg.blur_strength * 100.0).round();
-                if ui
-                    .add(egui::Slider::new(&mut blur_pct, 0.0..=100.0).text("Blur Strength (%)"))
-                    .changed()
-                {
-                    cfg.blur_strength = blur_pct / 100.0;
-                    *changed = true;
-                }
-                let mut refract_pct = (cfg.refraction_strength * 100.0).round();
-                if ui
-                    .add(
-                        egui::Slider::new(&mut refract_pct, 0.0..=100.0)
-                            .text("Glass Refraction (%)"),
-                    )
-                    .changed()
-                {
-                    cfg.refraction_strength = refract_pct / 100.0;
-                    *changed = true;
-                }
-                if ui
-                    .add(
-                        egui::Slider::new(&mut cfg.blur_refresh_hz, 5..=120)
-                            .suffix(" Hz")
-                            .text("Backdrop Refresh Rate"),
-                    )
-                    .changed()
-                {
-                    *changed = true;
+        let is_x11 = is_x11_exclusive_available(display_server);
+        platform_gated_ui(
+            ui,
+            pal,
+            is_x11,
+            "(X11 only)",
+            "Requires Linux X11 — unavailable on Wayland/macOS",
+            |ui, gpal, badge| {
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .checkbox(&mut cfg.bg_blur_refraction, "Background Blur & Refraction")
+                        .changed()
+                    {
+                        if !cfg.bg_blur_refraction {
+                            cfg.x11_compositor_blur = false;
+                        }
+                        *changed = true;
+                        *need_blur_refresh = true;
+                    }
+                    if let Some(tag) = badge {
+                        ui.label(RichText::new(tag).size(11.0).color(gpal.text_subtle));
+                    }
+                    ui.label(
+                        RichText::new(
+                            "⚠ Experimental — don't use this yet; it WILL lag and only works with your desktop background.",
+                        )
+                        .size(11.0)
+                        .color(gpal.warning),
+                    );
+                });
+                if cfg.bg_blur_refraction {
+                    ui.indent("blur_refraction_sliders", |ui| {
+                        let mut blur_pct = (cfg.blur_strength * 100.0).round();
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut blur_pct, 0.0..=100.0)
+                                    .text("Blur Strength (%)"),
+                            )
+                            .changed()
+                        {
+                            cfg.blur_strength = blur_pct / 100.0;
+                            *changed = true;
+                        }
+                        let mut refract_pct = (cfg.refraction_strength * 100.0).round();
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut refract_pct, 0.0..=100.0)
+                                    .text("Glass Refraction (%)"),
+                            )
+                            .changed()
+                        {
+                            cfg.refraction_strength = refract_pct / 100.0;
+                            *changed = true;
+                        }
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut cfg.blur_refresh_hz, 5..=120)
+                                    .suffix(" Hz")
+                                    .text("Backdrop Refresh Rate"),
+                            )
+                            .changed()
+                        {
+                            *changed = true;
+                        }
+                        ui.label(
+                            RichText::new("Higher values track smoother while moving the window; lower values save resources.")
+                                .size(11.0)
+                                .color(gpal.text_muted),
+                        );
+                    });
                 }
                 ui.label(
-                    RichText::new("Higher values track smoother while moving the window; lower values save resources.")
+                    RichText::new("Blurs and refracts the background behind the window.")
                         .size(11.0)
-                        .color(pal.text_muted),
+                        .color(gpal.text_muted),
                 );
-            });
-        }
-        let _ = display_server;
-        ui.label(
-            RichText::new("Blurs and refracts the background behind the window.")
-                .size(11.0)
-                .color(pal.text_muted),
+            },
         );
 
         ui.add_space(6.0);
-        let is_macos = cfg!(target_os = "macos");
-        ui.horizontal(|ui| {
-            let toggle_resp = ui.add_enabled(
-                is_macos,
-                egui::Checkbox::new(
-                    &mut cfg.macos_liquid_glass,
-                    "Native macOS Liquid Glass (macOS 26+)",
-                ),
-            );
-            if toggle_resp.changed() {
-                *changed = true;
-                *need_blur_refresh = true;
-            }
-            if !is_macos {
+        let is_macos = is_macos_exclusive_available(display_server);
+        platform_gated_ui(
+            ui,
+            pal,
+            is_macos,
+            "(macOS only)",
+            "Requires macOS (macOS 26+ for Liquid Glass)",
+            |ui, gpal, badge| {
+                ui.horizontal(|ui| {
+                    if ui
+                        .checkbox(
+                            &mut cfg.macos_liquid_glass,
+                            "Native macOS Liquid Glass (macOS 26+)",
+                        )
+                        .changed()
+                    {
+                        *changed = true;
+                        *need_blur_refresh = true;
+                    }
+                    if let Some(tag) = badge {
+                        ui.label(RichText::new(tag).size(11.0).color(gpal.text_subtle));
+                    }
+                });
                 ui.label(
-                    RichText::new("(macOS only)")
-                        .size(11.0)
-                        .color(pal.text_subtle),
+                    RichText::new(
+                        "Uses macOS's native Liquid Glass background effect (falls back to standard frosted glass on older macOS versions).",
+                    )
+                    .size(11.0)
+                    .color(gpal.text_muted),
                 );
-            }
-        });
-        ui.label(
-            RichText::new(
-                "Uses macOS's native Liquid Glass background effect (falls back to standard frosted glass on older macOS versions).",
+            },
+        );
+    });
+
+    ui.add_space(8.0);
+    section_card(ui, pal, "Find Bar Pill Glass", None, |ui| {
+        let mut fb_op_pct = (cfg.find_bar_opacity * 100.0).round();
+        if ui
+            .add(egui::Slider::new(&mut fb_op_pct, 15.0..=100.0).text("Find Bar Opacity (%)"))
+            .changed()
+        {
+            cfg.find_bar_opacity = fb_op_pct / 100.0;
+            *changed = true;
+        }
+        if ui
+            .add(
+                egui::Slider::new(&mut cfg.find_bar_border_radius, 0.0..=32.0)
+                    .text("Corner Radius (px)"),
             )
-            .size(11.0)
-            .color(pal.text_muted),
+            .changed()
+        {
+            *changed = true;
+        }
+        let mut fb_blur_pct = (cfg.find_bar_blur * 100.0).round();
+        if ui
+            .add(egui::Slider::new(&mut fb_blur_pct, 0.0..=100.0).text("Glass Blur (%)"))
+            .changed()
+        {
+            cfg.find_bar_blur = fb_blur_pct / 100.0;
+            *changed = true;
+        }
+        let mut fb_ref_pct = (cfg.find_bar_refraction * 100.0).round();
+        if ui
+            .add(egui::Slider::new(&mut fb_ref_pct, 0.0..=100.0).text("Glass Refraction (%)"))
+            .changed()
+        {
+            cfg.find_bar_refraction = fb_ref_pct / 100.0;
+            *changed = true;
+        }
+        ui.label(
+            RichText::new("Customize the centered /find pill transparency, roundness, blur, and refraction over the terminal below.")
+                .size(11.0)
+                .color(pal.text_muted),
         );
     });
 
@@ -381,6 +463,10 @@ fn draw_appearance_tab(
         cfg.blur_strength = d.blur_strength;
         cfg.refraction_strength = d.refraction_strength;
         cfg.blur_refresh_hz = d.blur_refresh_hz;
+        cfg.find_bar_opacity = d.find_bar_opacity;
+        cfg.find_bar_border_radius = d.find_bar_border_radius;
+        cfg.find_bar_blur = d.find_bar_blur;
+        cfg.find_bar_refraction = d.find_bar_refraction;
         cfg.x11_compositor_blur = d.x11_compositor_blur;
         cfg.macos_liquid_glass = d.macos_liquid_glass;
         *changed = true;
@@ -696,14 +782,19 @@ fn draw_qol_tab(
 
             ui.add_space(4.0);
             ui.horizontal(|ui| {
-                ui.label("Ctrl+Click Editor:");
+                let (editor_label, editor_hint) = if cfg!(target_os = "macos") {
+                    ("Cmd+Click Editor:", "System default (open / $VISUAL)")
+                } else {
+                    ("Ctrl+Click Editor:", "System default (xdg-open / $VISUAL)")
+                };
+                ui.label(editor_label);
                 if styled_text_input(
                     ui,
                     pal,
                     egui::Id::unique("cfg_editor_cmd"),
                     &mut cfg.editor_command,
-                    "System default (xdg-open / $VISUAL)",
-                    260.0,
+                    editor_hint,
+                    f32::INFINITY,
                     true,
                     false,
                 )
@@ -738,44 +829,99 @@ fn draw_qol_tab(
         ui.add_space(4.0);
         ui.horizontal(|ui| {
             ui.label("sudo keyring pw:");
-            styled_text_input(
-                ui,
-                pal,
-                egui::Id::unique("cfg_sudo_pw_draft"),
-                &mut state.sudo_pw_draft,
-                "Enter new sudo password",
-                190.0,
-                false,
-                true,
-            );
-            if pill_button(ui, "Save", ActionTone::AccentOutline, pal).clicked() {
-                if state.sudo_pw_draft.is_empty() {
-                    state.status_msg = Some("Enter a sudo password first.".to_string());
-                } else {
-                    match keyring::set_sudo_password(&state.sudo_pw_draft) {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if pill_button(ui, "Clear Saved", ActionTone::Danger, pal).clicked() {
+                    match keyring::delete_sudo_password() {
                         Ok(()) => {
-                            state.sudo_pw_draft.zeroize();
-                            state.status_msg =
-                                Some("sudo password saved to OS Keyring.".to_string());
+                            state.status_msg = Some("Cleared sudo password from keyring.".to_string());
                         }
                         Err(e) => {
                             state.status_msg = Some(format!("Keyring error: {e}"));
                         }
                     }
                 }
-            }
-            if pill_button(ui, "Clear Saved", ActionTone::Danger, pal).clicked() {
-                match keyring::delete_sudo_password() {
-                    Ok(()) => {
-                        state.status_msg = Some("Cleared sudo password from keyring.".to_string());
-                    }
-                    Err(e) => {
-                        state.status_msg = Some(format!("Keyring error: {e}"));
+                if pill_button(ui, "Save", ActionTone::AccentOutline, pal).clicked() {
+                    if state.sudo_pw_draft.is_empty() {
+                        state.status_msg = Some("Enter a sudo password first.".to_string());
+                    } else {
+                        match keyring::set_sudo_password(&state.sudo_pw_draft) {
+                            Ok(()) => {
+                                state.sudo_pw_draft.zeroize();
+                                state.status_msg =
+                                    Some("sudo password saved to OS Keyring.".to_string());
+                            }
+                            Err(e) => {
+                                state.status_msg = Some(format!("Keyring error: {e}"));
+                            }
+                        }
                     }
                 }
-            }
+                styled_text_input(
+                    ui,
+                    pal,
+                    egui::Id::unique("cfg_sudo_pw_draft"),
+                    &mut state.sudo_pw_draft,
+                    "Enter new sudo password",
+                    f32::INFINITY,
+                    false,
+                    true,
+                );
+            });
         });
     });
+
+    ui.add_space(8.0);
+    section_card(
+        ui,
+        pal,
+        "SFTP Browser",
+        Some("Default starting folders when opening the two-pane SFTP browser"),
+        |ui| {
+            ui.horizontal(|ui| {
+                ui.label("Default Local Start Path:");
+                if styled_text_input(
+                    ui,
+                    pal,
+                    egui::Id::unique("cfg_sftp_local_start"),
+                    &mut cfg.sftp_local_start_dir,
+                    "~ or /home/user",
+                    f32::INFINITY,
+                    true,
+                    false,
+                )
+                .changed()
+                {
+                    *changed = true;
+                }
+            });
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.label("Default Remote Start Path:");
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if pill_button(ui, "Reset SFTP Paths", ActionTone::Neutral, pal).clicked() {
+                        cfg.sftp_local_start_dir = crate::config::default_sftp_local_start_dir();
+                        cfg.sftp_remote_start_dir = crate::config::default_sftp_remote_start_dir();
+                        *changed = true;
+                        state.status_msg = Some("SFTP starting paths reset to $HOME and /.".to_string());
+                    }
+                    if styled_text_input(
+                        ui,
+                        pal,
+                        egui::Id::unique("cfg_sftp_remote_start"),
+                        &mut cfg.sftp_remote_start_dir,
+                        "/",
+                        f32::INFINITY,
+                        true,
+                        false,
+                    )
+                    .changed()
+                    {
+                        *changed = true;
+                    }
+                });
+            });
+        },
+    );
 
     ui.add_space(8.0);
     if pill_button(
@@ -797,6 +943,9 @@ fn draw_qol_tab(
         cfg.editor_command = d.editor_command;
         cfg.sudo_autofill_prompt = d.sudo_autofill_prompt;
         cfg.ssh_autofill_prompt = d.ssh_autofill_prompt;
+        cfg.sftp_local_start_dir = d.sftp_local_start_dir;
+        cfg.sftp_remote_start_dir = d.sftp_remote_start_dir;
+        cfg.sftp_show_hidden = d.sftp_show_hidden;
         *changed = true;
         state.status_msg = Some("QOL & Keyring toggles reset to defaults.".to_string());
     }
@@ -826,26 +975,28 @@ fn draw_import_export_tab(
         Some(&active_cfg),
         |ui| {
             ui.horizontal(|ui| {
-                styled_text_input(
-                    ui,
-                    pal,
-                    egui::Id::unique("cfg_toml_path"),
-                    &mut state.toml_path,
-                    "~/Downloads/frostyterm-config.toml",
-                    430.0,
-                    true,
-                    false,
-                );
-                if pill_button(ui, "Browse...", ActionTone::Neutral, pal).clicked() {
-                    if let Some(picked) = try_native_file_dialog(&state.toml_path) {
-                        state.toml_path = picked;
-                    } else {
-                        state.status_msg = Some(
-                            "File dialog unavailable; type or paste the .toml path directly."
-                                .to_string(),
-                        );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if pill_button(ui, "Browse...", ActionTone::Neutral, pal).clicked() {
+                        if let Some(picked) = try_native_file_dialog(&state.toml_path) {
+                            state.toml_path = picked;
+                        } else {
+                            state.status_msg = Some(
+                                "File dialog unavailable; type or paste the .toml path directly."
+                                    .to_string(),
+                            );
+                        }
                     }
-                }
+                    styled_text_input(
+                        ui,
+                        pal,
+                        egui::Id::unique("cfg_toml_path"),
+                        &mut state.toml_path,
+                        "~/Downloads/frostyterm-config.toml",
+                        f32::INFINITY,
+                        true,
+                        false,
+                    );
+                });
             });
             ui.add_space(8.0);
             ui.horizontal(|ui| {

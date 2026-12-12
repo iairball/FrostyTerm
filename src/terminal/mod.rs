@@ -21,7 +21,20 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
-use stream::{PasswordPromptMatch, ProcessResult, PtyStreamPreprocessor, StreamChunk};
+use stream::{Osc133Mark, PasswordPromptMatch, ProcessResult, PtyStreamPreprocessor, StreamChunk};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SearchMatch {
+    pub grid_line: i32,
+    pub start_col: usize,
+    pub end_col_inclusive: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PromptMark {
+    pub grid_line: i32,
+    pub exit_code: Option<i32>,
+}
 
 pub type PaneId = u64;
 pub type TabId = u64;
@@ -90,13 +103,16 @@ pub struct PasswordPromptState {
     pub message: String,
 }
 
-/// Active full-pane `/frosty` alternate-screen view and optional reveal animation state.
+pub const FROSTY_STATS_REFRESH_INTERVAL: Duration = Duration::from_secs(3);
+
+/// Active full-pane `/frosty` alternate-screen view, reveal animation, and live 3s stats state.
 #[derive(Debug, Clone)]
 pub struct FrostyView {
     pub info: FrostyInfo,
     pub frame: usize,
     pub total_frames: usize,
     pub next_frame_at: Option<Instant>,
+    pub next_stats_refresh: Instant,
 }
 
 pub struct Pane {
@@ -132,6 +148,9 @@ pub struct Pane {
     pub slash_buf: Option<String>,
     pub slash_selected_idx: usize,
     pub last_output_time: Instant,
+    pub prompt_marks: Vec<PromptMark>,
+    pub osc133_in_prompt: Option<bool>,
+    pub unread_output_while_scrolled: bool,
 
     // Keyring floating prompt
     pub password_prompt: Option<PasswordPromptState>,
@@ -213,6 +232,9 @@ impl Pane {
             slash_buf: None,
             slash_selected_idx: 0,
             last_output_time: Instant::now(),
+            prompt_marks: Vec::new(),
+            osc133_in_prompt: None,
+            unread_output_while_scrolled: false,
             password_prompt: None,
             suppressed_pw_prompt_until_newline: false,
             pending_ssh_target: None,
@@ -263,7 +285,13 @@ impl Pane {
     }
 
     pub fn is_at_empty_prompt(&self) -> bool {
-        if self.exited || self.password_prompt.is_some() || !self.can_track_prompt() {
+        if self.exited || self.password_prompt.is_some() {
+            return false;
+        }
+        if self.osc133_in_prompt == Some(false) && !self.pty.is_foreground_ssh() {
+            return false;
+        }
+        if self.osc133_in_prompt != Some(true) && !self.can_track_prompt() {
             return false;
         }
         check_empty_prompt_grid(
@@ -289,14 +317,55 @@ impl Pane {
         self.frosty_view.is_some()
     }
 
-    pub fn next_frosty_frame_at(&self) -> Option<Instant> {
-        self.frosty_view.as_ref().and_then(|v| v.next_frame_at)
+    pub fn next_frosty_wake_at(&self) -> Option<Instant> {
+        let view = self.frosty_view.as_ref()?;
+        Some(match view.next_frame_at {
+            Some(f) => f.min(view.next_stats_refresh),
+            None => view.next_stats_refresh,
+        })
+    }
+
+    pub fn needs_frosty_stats_refresh(&self, now: Instant) -> bool {
+        self.frosty_view
+            .as_ref()
+            .is_some_and(|v| now >= v.next_stats_refresh)
+    }
+
+    pub fn bump_frosty_stats_refresh(&mut self, next_at: Instant) {
+        if let Some(view) = self.frosty_view.as_mut() {
+            view.next_stats_refresh = next_at;
+        }
+    }
+
+    pub fn apply_frosty_live_refresh(&mut self, info: FrostyInfo) {
+        let Some(view) = self.frosty_view.as_mut() else {
+            return;
+        };
+        view.info = info;
+        self.redraw_frosty_view();
+    }
+
+    pub fn frosty_logo_alpha(&self) -> f32 {
+        let Some(view) = self.frosty_view.as_ref() else {
+            return 0.0;
+        };
+        if view.next_frame_at.is_none() || view.frame + 1 >= view.total_frames {
+            return 1.0;
+        }
+        let progress = (view.frame + 1) as f32 / view.total_frames.max(1) as f32;
+        progress.clamp(0.18, 1.0)
     }
 
     pub fn update_frosty_window_size(&mut self, width: u32, height: u32) {
+        let changed = self.frosty_view.as_ref().is_some_and(|v| {
+            v.info.window_width != width || v.info.window_height != height
+        });
         if let Some(view) = self.frosty_view.as_mut() {
             view.info.window_width = width;
             view.info.window_height = height;
+        }
+        if changed {
+            self.redraw_frosty_view();
         }
     }
 
@@ -340,13 +409,15 @@ impl Pane {
             frosty_fetch::format_frosty_alt_enter(&full0)
         };
         self.record_local_ansi(&seq);
+        let now = Instant::now();
         self.frosty_view = Some(FrostyView {
             info,
             frame: 0,
             total_frames: total,
             next_frame_at: Some(
-                Instant::now() + Duration::from_millis(frosty_fetch::FROSTY_FRAME_INTERVAL_MS),
+                now + Duration::from_millis(frosty_fetch::FROSTY_FRAME_INTERVAL_MS),
             ),
+            next_stats_refresh: now + FROSTY_STATS_REFRESH_INTERVAL,
         });
     }
 
@@ -422,6 +493,9 @@ impl Pane {
     pub fn clear_screen_and_scrollback(&mut self) {
         self.close_frosty_view();
         self.graphics.clear();
+        self.prompt_marks.clear();
+        self.osc133_in_prompt = None;
+        self.unread_output_while_scrolled = false;
         self.processor.advance(&mut self.term, b"\x1b[3J\x1b[2J\x1b[H");
         if !self.pty.is_foreground_busy() && !self.is_alt_screen() {
             self.pty.write_bytes(b"\x0c");
@@ -433,7 +507,105 @@ impl Pane {
     pub fn scroll_lines(&mut self, delta: i32) {
         if delta != 0 {
             self.term.scroll_display(Scroll::Delta(delta));
+            if self.term.grid().display_offset() == 0 {
+                self.unread_output_while_scrolled = false;
+            }
         }
+    }
+
+    pub fn scroll_to_bottom(&mut self) {
+        if self.term.grid().display_offset() > 0 {
+            self.term.scroll_display(Scroll::Bottom);
+        }
+        self.unread_output_while_scrolled = false;
+    }
+
+    pub fn scroll_to_grid_line(&mut self, grid_line: i32) {
+        let display_offset = self.term.grid().display_offset() as i32;
+        let vp_row = grid_line + display_offset;
+        if vp_row >= 0 && vp_row < self.lines as i32 {
+            return;
+        }
+        let hist = self.term.grid().history_size() as i32;
+        let target_row = (self.lines / 3) as i32;
+        let desired_offset = (target_row - grid_line).clamp(0, hist);
+        let delta = desired_offset - display_offset;
+        if delta != 0 {
+            self.scroll_lines(delta);
+        }
+    }
+
+    pub fn jump_to_prompt_mark(&mut self, prev: bool) -> bool {
+        if self.prompt_marks.is_empty() {
+            return false;
+        }
+        let cur_offset = self.term.grid().display_offset() as i32;
+        let viewport_top = -cur_offset;
+        let hist = self.term.grid().history_size() as i32;
+
+        if prev {
+            let target = self
+                .prompt_marks
+                .iter()
+                .rev()
+                .find(|m| m.grid_line < viewport_top)
+                .map(|m| m.grid_line);
+            if let Some(gl) = target {
+                let desired_offset = (-gl).clamp(0, hist);
+                let delta = desired_offset - cur_offset;
+                self.scroll_lines(delta);
+                return delta != 0;
+            }
+            false
+        } else {
+            let target = self
+                .prompt_marks
+                .iter()
+                .find(|m| m.grid_line > viewport_top)
+                .map(|m| m.grid_line);
+            match target {
+                Some(gl) => {
+                    let desired_offset = (-gl).clamp(0, hist);
+                    let delta = desired_offset - cur_offset;
+                    if desired_offset == 0 {
+                        self.scroll_to_bottom();
+                    } else {
+                        self.scroll_lines(delta);
+                    }
+                    delta != 0
+                }
+                None if cur_offset > 0 => {
+                    self.scroll_to_bottom();
+                    true
+                }
+                None => false,
+            }
+        }
+    }
+
+    pub fn search_grid(
+        &self,
+        query: &str,
+        case_sensitive: bool,
+        use_regex: bool,
+        whole_word: bool,
+    ) -> Result<Vec<SearchMatch>, String> {
+        search_term_grid(
+            &self.term,
+            self.cols,
+            query,
+            case_sensitive,
+            use_regex,
+            whole_word,
+        )
+    }
+
+    fn shift_scrollback_marks(&mut self, rows_scrolled: i32, max_scrollback: usize) {
+        if rows_scrolled <= 0 {
+            return;
+        }
+        self.graphics.scroll_placements(rows_scrolled, max_scrollback);
+        shift_prompt_marks(&mut self.prompt_marks, rows_scrolled, max_scrollback);
     }
 
     pub fn start_selection(&mut self, point: Point, ty: SelectionType) {
@@ -502,6 +674,7 @@ impl Pane {
         ssh_catalog: &system::keyring::SshCatalog,
         window_focused: bool,
         history: &mut HistoryStore,
+        clipboard: &mut Option<arboard::Clipboard>,
     ) -> (bool, Option<String>) {
         let mut had_output = false;
         let mut finished_notice: Option<String> = None;
@@ -528,7 +701,7 @@ impl Pane {
                 self.prompt_idle_cursor = None;
             }
             self.last_output_time = Instant::now();
-            let prev_history = self.term.grid().history_size();
+            let mut step_prev_history = self.term.grid().history_size();
             let ProcessResult {
                 chunks,
                 pw_match,
@@ -538,16 +711,62 @@ impl Pane {
                 self.suppressed_pw_prompt_until_newline = false;
             }
 
+            let advance_scrollback = |pane_self: &mut Pane, prev_hist: &mut usize| {
+                let new_hist = pane_self.term.grid().history_size();
+                if new_hist > *prev_hist {
+                    pane_self.shift_scrollback_marks(
+                        (new_hist - *prev_hist) as i32,
+                        cfg.scrollback_lines,
+                    );
+                    *prev_hist = new_hist;
+                }
+            };
+
             for chunk in chunks {
                 match chunk {
                     StreamChunk::TerminalBytes(bytes) => {
                         self.processor.advance(&mut self.term, &bytes);
+                        advance_scrollback(self, &mut step_prev_history);
                     }
                     StreamChunk::Osc7Cwd(path) => {
                         let p = PathBuf::from(path);
                         if p.is_dir() {
                             self.osc7_cwd = Some(p);
                             self.has_live_osc7_cwd = true;
+                        }
+                    }
+                    StreamChunk::Osc133(mark) => {
+                        let cur_line = self.term.grid().cursor.point.line.0;
+                        match mark {
+                            Osc133Mark::PromptStart => {
+                                self.osc133_in_prompt = Some(true);
+                                if !self
+                                    .prompt_marks
+                                    .last()
+                                    .is_some_and(|m| m.grid_line == cur_line && m.exit_code.is_none())
+                                {
+                                    self.prompt_marks.push(PromptMark {
+                                        grid_line: cur_line,
+                                        exit_code: None,
+                                    });
+                                }
+                            }
+                            Osc133Mark::PromptEnd => {
+                                self.osc133_in_prompt = Some(true);
+                            }
+                            Osc133Mark::CommandStart => {
+                                self.osc133_in_prompt = Some(false);
+                            }
+                            Osc133Mark::CommandFinished(code) => {
+                                if let Some(last) = self.prompt_marks.last_mut() {
+                                    last.exit_code = code;
+                                } else if code.is_some_and(|c| c != 0) {
+                                    self.prompt_marks.push(PromptMark {
+                                        grid_line: cur_line,
+                                        exit_code: code,
+                                    });
+                                }
+                            }
                         }
                     }
                     StreamChunk::KittyApc(body) => {
@@ -574,6 +793,7 @@ impl Pane {
                                 if rows_to_advance > 0 {
                                     let nl = "\r\n".repeat(rows_to_advance as usize);
                                     self.processor.advance(&mut self.term, nl.as_bytes());
+                                    advance_scrollback(self, &mut step_prev_history);
                                 }
                             }
                         }
@@ -589,16 +809,13 @@ impl Pane {
                         ) {
                             let nl = "\r\n".repeat(rows as usize);
                             self.processor.advance(&mut self.term, nl.as_bytes());
+                            advance_scrollback(self, &mut step_prev_history);
                         }
                     }
                 }
             }
 
-            let new_history = self.term.grid().history_size();
-            if new_history > prev_history {
-                self.graphics
-                    .scroll_placements((new_history - prev_history) as i32, cfg.scrollback_lines);
-            }
+            self.unread_output_while_scrolled = self.term.grid().display_offset() > 0;
 
             if !self.suppressed_pw_prompt_until_newline
                 && let Some(m) = pw_match
@@ -635,7 +852,10 @@ impl Pane {
                     self.pty.write_bytes(reply.as_bytes());
                 }
                 TermEvent::ClipboardStore(_, text) => {
-                    if let Ok(mut cb) = arboard::Clipboard::new() {
+                    if clipboard.is_none() {
+                        *clipboard = arboard::Clipboard::new().ok();
+                    }
+                    if let Some(cb) = clipboard.as_mut() {
                         let _ = cb.set_text(text);
                     }
                 }
@@ -996,6 +1216,20 @@ impl PaneNode {
             }
         }
     }
+
+    pub fn balance_ratios(&mut self) {
+        if let PaneNode::Split {
+            ratio,
+            first,
+            second,
+            ..
+        } = self
+        {
+            *ratio = 0.5;
+            first.balance_ratios();
+            second.balance_ratios();
+        }
+    }
 }
 
 pub struct Tab {
@@ -1003,6 +1237,8 @@ pub struct Tab {
     pub custom_title: Option<String>,
     pub root: PaneNode,
     pub active_pane: PaneId,
+    pub zoomed_pane: Option<PaneId>,
+    pub sync_input: bool,
 }
 
 impl Tab {
@@ -1177,6 +1413,52 @@ pub struct SavedTab {
     pub root: SavedPaneNode,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WindowGeometry {
+    #[serde(default)]
+    pub position: Option<(i32, i32)>,
+    pub width: u32,
+    pub height: u32,
+    #[serde(default)]
+    pub was_maximized: bool,
+}
+
+impl WindowGeometry {
+    pub const MIN_WIDTH: u32 = 420;
+    pub const MAX_WIDTH: u32 = 7680;
+    pub const MIN_HEIGHT: u32 = 280;
+    pub const MAX_HEIGHT: u32 = 4320;
+
+    pub fn path() -> PathBuf {
+        Config::data_dir().join("window_state.toml")
+    }
+
+    pub fn clamped(self) -> Self {
+        Self {
+            position: self.position,
+            width: self.width.clamp(Self::MIN_WIDTH, Self::MAX_WIDTH),
+            height: self.height.clamp(Self::MIN_HEIGHT, Self::MAX_HEIGHT),
+            was_maximized: self.was_maximized,
+        }
+    }
+
+    pub fn load() -> Option<Self> {
+        let raw = fs::read_to_string(Self::path()).ok()?;
+        let parsed: WindowGeometry = toml::from_str(&raw).ok()?;
+        Some(parsed.clamped())
+    }
+
+    pub fn save(&self) {
+        let path = Self::path();
+        if let Some(p) = path.parent() {
+            let _ = fs::create_dir_all(p);
+        }
+        if let Ok(raw) = toml::to_string_pretty(&self.clamped()) {
+            let _ = fs::write(path, raw);
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SessionSnapshot {
     pub active_tab_idx: usize,
@@ -1262,6 +1544,170 @@ fn resolve_pane_cwd(
         return Some(osc7.clone());
     }
     pty_cwd().or_else(|| osc7_cwd.cloned())
+}
+
+pub fn shift_prompt_marks(marks: &mut Vec<PromptMark>, rows_scrolled: i32, max_scrollback: usize) {
+    if rows_scrolled <= 0 {
+        return;
+    }
+    let min_line = -(max_scrollback as i32);
+    marks.retain_mut(|m| {
+        m.grid_line -= rows_scrolled;
+        m.grid_line >= min_line
+    });
+}
+
+fn find_substring_byte_ranges(haystack: &str, needle: &str, case_sensitive: bool) -> Vec<(usize, usize)> {
+    let mut ranges = Vec::new();
+    if needle.is_empty() || haystack.is_empty() {
+        return ranges;
+    }
+    if case_sensitive {
+        let mut pos = 0;
+        while let Some(rel) = haystack[pos..].find(needle) {
+            let start = pos + rel;
+            let end = start + needle.len();
+            ranges.push((start, end));
+            pos = end;
+        }
+        return ranges;
+    }
+    let needle_chars: Vec<char> = needle.chars().flat_map(|c| c.to_lowercase()).collect();
+    if needle_chars.is_empty() {
+        return ranges;
+    }
+    let hay_chars: Vec<(usize, char)> = haystack.char_indices().collect();
+    let mut i = 0;
+    while i < hay_chars.len() {
+        let start_byte = hay_chars[i].0;
+        let mut matched_idx = i;
+        let mut needle_pos = 0;
+        while matched_idx < hay_chars.len() && needle_pos < needle_chars.len() {
+            let lower_chunk: Vec<char> = hay_chars[matched_idx].1.to_lowercase().collect();
+            if needle_pos + lower_chunk.len() > needle_chars.len()
+                || lower_chunk[..] != needle_chars[needle_pos..needle_pos + lower_chunk.len()]
+            {
+                break;
+            }
+            needle_pos += lower_chunk.len();
+            matched_idx += 1;
+        }
+        if needle_pos == needle_chars.len() {
+            let end_byte = if matched_idx < hay_chars.len() {
+                hay_chars[matched_idx].0
+            } else {
+                haystack.len()
+            };
+            ranges.push((start_byte, end_byte));
+            i = matched_idx;
+        } else {
+            i += 1;
+        }
+    }
+    ranges
+}
+
+fn is_word_char(ch: char) -> bool {
+    ch.is_alphanumeric() || ch == '_'
+}
+
+fn has_word_boundaries(haystack: &str, sb: usize, eb: usize) -> bool {
+    let prev_is_word = haystack[..sb]
+        .chars()
+        .next_back()
+        .is_some_and(is_word_char);
+    let next_is_word = haystack[eb..].chars().next().is_some_and(is_word_char);
+    !prev_is_word && !next_is_word
+}
+
+pub fn search_term_grid<T>(
+    term: &Term<T>,
+    cols: usize,
+    query: &str,
+    case_sensitive: bool,
+    use_regex: bool,
+    whole_word: bool,
+) -> Result<Vec<SearchMatch>, String> {
+    if query.is_empty() || cols == 0 {
+        return Ok(Vec::new());
+    }
+    let compiled_re = if use_regex {
+        Some(
+            regex::RegexBuilder::new(query)
+                .case_insensitive(!case_sensitive)
+                .build()
+                .map_err(|e| format!("Invalid regex: {e}"))?,
+        )
+    } else {
+        None
+    };
+
+    let grid = term.grid();
+    let hist = grid.history_size() as i32;
+    let screen = grid.screen_lines() as i32;
+    let mut matches = Vec::new();
+    let mut row_str = String::new();
+    let mut byte_to_col: Vec<usize> = Vec::new();
+    let mut utf8_buf = [0u8; 4];
+
+    for line_idx in (-hist)..screen {
+        row_str.clear();
+        byte_to_col.clear();
+        let row = &grid[Line(line_idx)];
+        let mut trimmed_byte_len = 0usize;
+        for c in 0..cols {
+            let cell = &row[Column(c)];
+            if cell
+                .flags
+                .contains(alacritty_terminal::term::cell::Flags::WIDE_CHAR_SPACER)
+            {
+                continue;
+            }
+            let encoded = cell.c.encode_utf8(&mut utf8_buf);
+            row_str.push_str(encoded);
+            for _ in 0..encoded.len() {
+                byte_to_col.push(c);
+            }
+            if cell.c != ' ' {
+                trimmed_byte_len = row_str.len();
+            }
+        }
+        let haystack = &row_str[..trimmed_byte_len];
+        if haystack.is_empty() {
+            continue;
+        }
+
+        if let Some(re) = compiled_re.as_ref() {
+            for m in re.find_iter(haystack) {
+                if m.start() < m.end()
+                    && (!whole_word || has_word_boundaries(haystack, m.start(), m.end()))
+                    && let Some(&sc) = byte_to_col.get(m.start())
+                    && let Some(&ec) = byte_to_col.get(m.end() - 1)
+                {
+                    matches.push(SearchMatch {
+                        grid_line: line_idx,
+                        start_col: sc,
+                        end_col_inclusive: ec,
+                    });
+                }
+            }
+        } else {
+            for (sb, eb) in find_substring_byte_ranges(haystack, query, case_sensitive) {
+                if sb < eb
+                    && (!whole_word || has_word_boundaries(haystack, sb, eb))
+                    && let Some(&sc) = byte_to_col.get(sb)
+                    && let Some(&ec) = byte_to_col.get(eb - 1)
+                {
+                    matches.push(SearchMatch {
+                        grid_line: line_idx,
+                        start_col: sc,
+                        end_col_inclusive: ec,
+                    });
+                }
+            }
+        }
+    }
+    Ok(matches)
 }
 
 #[cfg(test)]
@@ -1383,6 +1829,178 @@ mod tests {
             Some(live_osc7)
         );
         assert!(!called);
+    }
+
+    #[test]
+    fn frosty_view_tracks_3s_refresh_schedule_and_cleans_up_on_close() {
+        let view = FrostyView {
+            info: frosty_fetch::FrostyInfo::from_snapshot(
+                crate::system::sysinfo_snap::SysSnapshot {
+                    os_name: "Linux".to_string(),
+                    host_name: "box".to_string(),
+                    cpu_percent: 10.0,
+                    cpu_brand: "CPU".to_string(),
+                    cpu_cores: 8,
+                    ram_used_gib: 4.0,
+                    ram_total_gib: 16.0,
+                    ram_percent: 25.0,
+                    swap_used_gib: 0.0,
+                    swap_total_gib: 0.0,
+                    gpu_name: "GPU".to_string(),
+                    gpu_adapter_name: "GPU".to_string(),
+                    gpu_util_percent: None,
+                    gpu_vram_used_mib: None,
+                    gpu_vram_total_mib: None,
+                    gpu_temp_c: None,
+                    uptime_secs: 60,
+                },
+                &Config::default(),
+                "X11",
+                (1060, 660),
+                "bash".to_string(),
+                1,
+                1,
+                12,
+                (40, 40),
+            ),
+            frame: frosty_fetch::FROSTY_TOTAL_FRAMES - 1,
+            total_frames: frosty_fetch::FROSTY_TOTAL_FRAMES,
+            next_frame_at: None,
+            next_stats_refresh: Instant::now() + FROSTY_STATS_REFRESH_INTERVAL,
+        };
+        assert_eq!(FROSTY_STATS_REFRESH_INTERVAL, Duration::from_secs(3));
+        assert!(view.next_stats_refresh > Instant::now());
+
+        let mut frosty_opt = Some(view);
+        assert!(frosty_opt.is_some());
+        frosty_opt = None;
+        assert!(frosty_opt.is_none());
+    }
+
+    #[test]
+    fn window_geometry_clamps_and_roundtrips_toml() {
+        // X11 / macOS geometry with explicit position
+        let tiny = WindowGeometry {
+            position: Some((-1400, 42)),
+            width: 100,
+            height: 50,
+            was_maximized: false,
+        }
+        .clamped();
+        assert_eq!(tiny.width, WindowGeometry::MIN_WIDTH);
+        assert_eq!(tiny.height, WindowGeometry::MIN_HEIGHT);
+        assert_eq!(tiny.position, Some((-1400, 42)));
+
+        let huge = WindowGeometry {
+            position: Some((100, 200)),
+            width: 99999,
+            height: 99999,
+            was_maximized: true,
+        }
+        .clamped();
+        assert_eq!(huge.width, WindowGeometry::MAX_WIDTH);
+        assert_eq!(huge.height, WindowGeometry::MAX_HEIGHT);
+        assert!(huge.was_maximized);
+
+        let toml_str = toml::to_string_pretty(&huge).expect("serialize WindowGeometry");
+        let parsed: WindowGeometry = toml::from_str(&toml_str).expect("deserialize WindowGeometry");
+        assert_eq!(parsed, huge);
+
+        // Wayland geometry with position: None (size-only)
+        let wayland = WindowGeometry {
+            position: None,
+            width: 1280,
+            height: 720,
+            was_maximized: false,
+        };
+        let wayland_toml = toml::to_string_pretty(&wayland).expect("serialize Wayland geometry");
+        assert!(!wayland_toml.contains("position"));
+        let wayland_parsed: WindowGeometry =
+            toml::from_str(&wayland_toml).expect("deserialize Wayland geometry");
+        assert_eq!(wayland_parsed, wayland);
+    }
+
+    #[test]
+    fn search_term_grid_handles_plain_case_regex_and_invalid_regex() {
+        use alacritty_terminal::event::VoidListener;
+
+        let dims = TermDimensions { cols: 48, lines: 6 };
+        let mut term = Term::new(TermConfig::default(), &dims, VoidListener);
+        let mut proc = Processor::<alacritty_terminal::vte::ansi::StdSyncHandler>::new();
+        proc.advance(
+            &mut term,
+            b"Error: failed on port 8080\r\nok ok\r\nwarning error 9090\r\nerrors error_code\r\n",
+        );
+
+        // Case-insensitive plain substring finds "Error", "error", "errors", "error_code"
+        let insens = search_term_grid(&term, 48, "error", false, false, false).expect("search ok");
+        assert_eq!(insens.len(), 4);
+        assert_eq!(insens[0], SearchMatch { grid_line: 0, start_col: 0, end_col_inclusive: 4 });
+        assert_eq!(insens[1], SearchMatch { grid_line: 2, start_col: 8, end_col_inclusive: 12 });
+
+        // Whole-word case-insensitive excludes "errors" and "error_code", keeping "Error" & "error"
+        let word_insens =
+            search_term_grid(&term, 48, "error", false, false, true).expect("word search ok");
+        assert_eq!(word_insens.len(), 2);
+        assert_eq!(word_insens[0].grid_line, 0);
+        assert_eq!(word_insens[1].grid_line, 2);
+
+        // Whole-word + case-sensitive finds only standalone lowercase "error"
+        let word_sens =
+            search_term_grid(&term, 48, "error", true, false, true).expect("word sens ok");
+        assert_eq!(word_sens.len(), 1);
+        assert_eq!(word_sens[0].grid_line, 2);
+
+        // Regex search finds port numbers (with whole_word)
+        let re_hits =
+            search_term_grid(&term, 48, r"\d{4}", false, true, true).expect("regex ok");
+        assert_eq!(re_hits.len(), 2);
+        assert_eq!(re_hits[0].start_col, 22);
+        assert_eq!(re_hits[0].end_col_inclusive, 25);
+
+        // Invalid regex returns clean Err rather than panicking
+        let invalid = search_term_grid(&term, 48, "[unclosed", false, true, false);
+        assert!(invalid.is_err());
+    }
+
+    #[test]
+    fn prompt_marks_shift_and_prune_with_scrollback() {
+        let mut marks = vec![
+            PromptMark { grid_line: -10, exit_code: Some(0) },
+            PromptMark { grid_line: -2, exit_code: Some(1) },
+            PromptMark { grid_line: 4, exit_code: None },
+        ];
+        shift_prompt_marks(&mut marks, 5, 12);
+        // -10 -> -15 (pruned < -12), -2 -> -7 (kept), 4 -> -1 (kept)
+        assert_eq!(
+            marks,
+            vec![
+                PromptMark { grid_line: -7, exit_code: Some(1) },
+                PromptMark { grid_line: -1, exit_code: None },
+            ]
+        );
+    }
+
+    #[test]
+    fn balance_ratios_resets_all_splits_recursively() {
+        let mut root = PaneNode::Leaf(1);
+        assert!(root.split_leaf(1, SplitDirection::Horizontal, 2));
+        assert!(root.split_leaf(2, SplitDirection::Vertical, 3));
+        root.set_ratio_at_path(&[], 0.25);
+        root.set_ratio_at_path(&[true], 0.72);
+
+        root.balance_ratios();
+
+        match root {
+            PaneNode::Split { ratio, second, .. } => {
+                assert!((ratio - 0.5).abs() < f32::EPSILON);
+                match *second {
+                    PaneNode::Split { ratio: r2, .. } => assert!((r2 - 0.5).abs() < f32::EPSILON),
+                    _ => panic!("expected nested Split"),
+                }
+            }
+            _ => panic!("expected root Split"),
+        }
     }
 }
 

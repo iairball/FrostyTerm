@@ -7,22 +7,33 @@ pub const FROSTY_CARD_LINES: usize = 13;
 pub const FROSTY_TOTAL_FRAMES: usize = 24;
 pub const FROSTY_FRAME_INTERVAL_MS: u64 = 80;
 pub const FROSTY_LEFT_WIDTH: usize = 30;
-pub const FROSTY_HINT_TEXT: &str = "Press Ctrl+C to exit";
+pub const FROSTY_LOGO_SLOT_COLS: usize = FROSTY_LEFT_WIDTH;
+pub const FROSTY_LOGO_SLOT_ROWS: usize = 7;
+pub const FROSTY_HINT_TEXT: &str = "Live · 3s  ·  Ctrl+C / Esc / q to exit";
 pub const FROSTY_ALT_EXIT: &str = "\x1b[?25h\x1b[?1049l";
 const COLUMN_GAP: &str = "   ";
 const CARD_HORIZONTAL_MARGIN: usize = 2;
 const DIVIDER_DEFAULT_WIDTH: usize = 32;
 
-/// Base 13x30 artwork: 7-row classic 6-pointed snowflake (rows 0..=6), 1-row gap (row 7),
+/// Pixel-snapped destination rectangle for the `/frosty` PNG logo inside a pane.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FrostyLogoRect {
+    pub x: f32,
+    pub y: f32,
+    pub w: u32,
+    pub h: u32,
+}
+
+/// Base 13x30 artwork: 7-row reserved transparent PNG logo slot (rows 0..=6), 1-row gap (row 7),
 /// and 5-row geometric `FROSTY` block lettering (rows 8..=12).
 const LEFT_ART_ROWS: [&str; FROSTY_CARD_LINES] = [
-    "           ╲│   │╱            ",
-    "          ──╲   ╱──           ",
-    "       ╲  ╲  ╲ ╱  ╱  ╱        ",
-    "     ─────────╳─────────      ",
-    "       ╱  ╱  ╱ ╲  ╲  ╲        ",
-    "          ──╱   ╲──           ",
-    "           ╱│   │╲            ",
+    "                              ",
+    "                              ",
+    "                              ",
+    "                              ",
+    "                              ",
+    "                              ",
+    "                              ",
     "                              ",
     "████ ███▖ ▗██▖ ▗███ ████ █  █ ",
     "█    █  █ █  █ █     ▐▌  ▝▙▟▘ ",
@@ -43,6 +54,10 @@ pub struct FrostyInfo {
     pub ram_used_gib: f64,
     pub ram_total_gib: f64,
     pub gpu_name: String,
+    pub gpu_util_percent: Option<f32>,
+    pub gpu_vram_used_mib: Option<u64>,
+    pub gpu_vram_total_mib: Option<u64>,
+    pub gpu_temp_c: Option<f32>,
     pub display_server: String,
     pub window_width: u32,
     pub window_height: u32,
@@ -86,14 +101,16 @@ impl FrostyInfo {
             ram_used_gib: snap.ram_used_gib,
             ram_total_gib: snap.ram_total_gib,
             gpu_name: snap.gpu_adapter_name,
+            gpu_util_percent: snap.gpu_util_percent,
+            gpu_vram_used_mib: snap.gpu_vram_used_mib,
+            gpu_vram_total_mib: snap.gpu_vram_total_mib,
+            gpu_temp_c: snap.gpu_temp_c,
             display_server: display_server.to_string(),
             window_width: window_size.0,
             window_height: window_size.1,
             theme_name: cfg.theme_name.clone(),
             opacity_pct: (cfg.opacity * 100.0).round().clamp(0.0, 100.0) as u8,
-            blur_enabled: cfg.bg_blur_refraction
-                || cfg.x11_compositor_blur
-                || (cfg!(target_os = "macos") && cfg.macos_liquid_glass),
+            blur_enabled: is_blur_active_for_display_server(display_server, cfg),
             grain_enabled: cfg.glass_grain,
             font_family: cfg.font_family.clone(),
             font_size: cfg.font_size,
@@ -127,7 +144,13 @@ impl FrostyInfo {
             self.cpu_percent
         );
         let mem_str = format!("{:.2} / {:.2} GiB", self.ram_used_gib, self.ram_total_gib);
-        let gpu_str = self.gpu_name.clone();
+        let gpu_str = format_gpu_telemetry(
+            &self.gpu_name,
+            self.gpu_util_percent,
+            self.gpu_vram_used_mib,
+            self.gpu_vram_total_mib,
+            self.gpu_temp_c,
+        );
         let disp_str = format!(
             "{} · {}×{}",
             self.display_server, self.window_width, self.window_height
@@ -184,6 +207,92 @@ impl FrostyInfo {
         (min_cols, min_lines)
     }
 
+    /// Computes the pixel-snapped destination rectangle for the `/frosty` PNG logo centered inside
+    /// the reserved `30×7` left-column slot, or `None` if the pane is below `min_grid_size()`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn logo_target_rect(
+        &self,
+        pane_x: f32,
+        pane_y: f32,
+        cols: usize,
+        lines: usize,
+        cell_w: f32,
+        cell_h: f32,
+        src_w: u32,
+        src_h: u32,
+    ) -> Option<FrostyLogoRect> {
+        let (min_cols, min_lines) = self.min_grid_size();
+        if cols < min_cols
+            || lines < min_lines
+            || cell_w <= 0.0
+            || cell_h <= 0.0
+            || src_w == 0
+            || src_h == 0
+        {
+            return None;
+        }
+        let left_margin = cols.saturating_sub(self.card_width()) / 2;
+        let usable = lines - 1;
+        let top_pad = usable.saturating_sub(FROSTY_CARD_LINES) / 2;
+
+        let slot_x = pane_x + left_margin as f32 * cell_w;
+        let slot_y = pane_y + top_pad as f32 * cell_h;
+        let slot_w = FROSTY_LOGO_SLOT_COLS as f32 * cell_w;
+        let slot_h = FROSTY_LOGO_SLOT_ROWS as f32 * cell_h;
+
+        let aspect = src_w as f32 / src_h as f32;
+        let mut draw_w = slot_w;
+        let mut draw_h = draw_w / aspect;
+        if draw_h > slot_h {
+            draw_h = slot_h;
+            draw_w = draw_h * aspect;
+        }
+
+        let max_w = slot_w.round().max(1.0) as u32;
+        let max_h = slot_h.round().max(1.0) as u32;
+        let w = (draw_w.round().max(1.0) as u32).min(max_w);
+        let h = (draw_h.round().max(1.0) as u32).min(max_h);
+        let x = (slot_x + (slot_w - w as f32) * 0.5).round();
+        let y = (slot_y + (slot_h - h as f32) * 0.5).round();
+        Some(FrostyLogoRect { x, y, w, h })
+    }
+}
+
+/// Returns true only if the active display server actually supports the enabled blur/glass
+/// option in `cfg` (preserving shared `config.toml` values across X11, Wayland, and macOS).
+pub fn is_blur_active_for_display_server(display_server: &str, cfg: &Config) -> bool {
+    if display_server.eq_ignore_ascii_case("X11") {
+        cfg.bg_blur_refraction || cfg.x11_compositor_blur
+    } else if display_server.eq_ignore_ascii_case("macOS") {
+        cfg.macos_liquid_glass
+    } else {
+        false
+    }
+}
+
+/// Computes the pixel-aligned grid origin inside a `/frosty` pane so any sub-cell horizontal or
+/// vertical remainder (`pane_w - cols * cell_w`, `pane_h - lines * cell_h`) is split evenly on
+/// both sides, keeping the centered text card and PNG logo aligned inside the pane rect.
+#[allow(clippy::too_many_arguments)]
+pub fn frosty_pane_grid_origin(
+    pane_x: f32,
+    pane_y: f32,
+    pane_w: f32,
+    pane_h: f32,
+    cols: usize,
+    lines: usize,
+    cell_w: f32,
+    cell_h: f32,
+) -> (f32, f32) {
+    let rem_x = (pane_w - cols as f32 * cell_w).max(0.0);
+    let rem_y = (pane_h - lines as f32 * cell_h).max(0.0);
+    (
+        (pane_x + rem_x * 0.5).round(),
+        (pane_y + rem_y * 0.5).round(),
+    )
+}
+
+impl FrostyInfo {
     /// Converts `(min_cols, min_lines)` into physical window pixels matching `/resize`.
     pub fn min_window_px(&self, cell_w: f32, cell_h: f32) -> (u32, u32) {
         let (min_cols, min_lines) = self.min_grid_size();
@@ -435,7 +544,7 @@ fn render_left_row(
 ) -> String {
     let base = LEFT_ART_ROWS[row];
     let maturity = row_reveal_maturity(row, frame, total_frames, settled);
-    if maturity <= 0.0 || row == 7 {
+    if maturity <= 0.0 || row < 8 {
         return " ".repeat(FROSTY_LEFT_WIDTH);
     }
 
@@ -474,32 +583,26 @@ fn render_left_row(
 
 /// Smooth top-to-bottom reveal progression without twinkling or abrupt pops.
 fn row_reveal_maturity(row: usize, frame: usize, total_frames: usize, settled: bool) -> f32 {
-    if row == 7 {
+    if row < 8 {
         return 0.0;
     }
     if settled {
         return 1.0;
     }
-    let step = if row < 7 { row } else { row - 1 } as f32;
+    let step = (row - 8) as f32 * 2.2;
     let progress = frame as f32 / (total_frames.saturating_sub(1).max(1)) as f32;
-    let reveal_head = 1.0 + progress * 14.5;
+    let reveal_head = 1.0 + progress * 12.0;
     if reveal_head < step {
         0.0
     } else {
-        ((reveal_head - step) / 4.0).clamp(0.15, 1.0)
+        ((reveal_head - step) / 3.5).clamp(0.15, 1.0)
     }
 }
 
 fn settled_gradient_color(row: usize, col: usize, pal: &FrostPalette) -> [u8; 3] {
-    let t = if row <= 6 {
-        let vert = 1.0 - (row as f32 / 6.0);
-        let horiz = 1.0 - ((col as f32 - 14.0).abs() / 10.0).clamp(0.0, 1.0);
-        (vert * 0.82 + horiz * 0.18).clamp(0.0, 1.0)
-    } else {
-        let vert = 1.0 - ((row.saturating_sub(8)) as f32 / 4.0);
-        let sheen = (1.0 - (col as f32 / 29.0)) * 0.10;
-        (vert * 0.88 + sheen).clamp(0.0, 1.0)
-    };
+    let vert = 1.0 - ((row.saturating_sub(8)) as f32 / 4.0);
+    let sheen = (1.0 - (col as f32 / 29.0)) * 0.10;
+    let t = (vert * 0.88 + sheen).clamp(0.0, 1.0);
     blue_to_white_gradient(t, pal)
 }
 
@@ -603,6 +706,40 @@ fn compact_cpu_brand(brand: &str) -> String {
         s = s.replace(noise, "");
     }
     s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn format_gpu_telemetry(
+    name: &str,
+    util: Option<f32>,
+    vram_used: Option<u64>,
+    vram_total: Option<u64>,
+    temp_c: Option<f32>,
+) -> String {
+    let mut out = name.to_string();
+    if let Some(u) = util {
+        let _ = write!(out, " · {u:.0}%");
+    }
+    match (vram_used, vram_total) {
+        (Some(used), Some(total)) if total >= 1024 => {
+            let _ = write!(
+                out,
+                " · {:.1}/{:.1} GiB",
+                used as f64 / 1024.0,
+                total as f64 / 1024.0
+            );
+        }
+        (Some(used), Some(total)) => {
+            let _ = write!(out, " · {used}/{total} MiB");
+        }
+        (Some(used), None) => {
+            let _ = write!(out, " · {used} MiB");
+        }
+        _ => {}
+    }
+    if let Some(t) = temp_c {
+        let _ = write!(out, " · {t:.0}°C");
+    }
+    out
 }
 
 fn format_uptime(secs: u64) -> String {
@@ -758,6 +895,10 @@ mod tests {
             ram_used_gib: 11.42,
             ram_total_gib: 31.28,
             gpu_name: "AMD Radeon RX 7900 XTX (RADV NAVI31)".to_string(),
+            gpu_util_percent: None,
+            gpu_vram_used_mib: None,
+            gpu_vram_total_mib: None,
+            gpu_temp_c: None,
             display_server: "X11".to_string(),
             window_width: 1060,
             window_height: 660,
@@ -834,33 +975,49 @@ mod tests {
                     "row {idx} should not contain particle '{particle}'"
                 );
             }
-        }
-
-        // Verify snowflake symmetry across rows 0..=6 (horizontal mirror around col 14, vertical around row 3)
-        let flip_h = |c: char| match c {
-            '╲' => '╱',
-            '╱' => '╲',
-            other => other,
-        };
-        let grid: Vec<Vec<char>> = LEFT_ART_ROWS[..7]
-            .iter()
-            .map(|r| r.chars().collect())
-            .collect();
-        for r in 0..7 {
-            for c in 0..=28 {
-                assert_eq!(
-                    grid[r][c],
-                    flip_h(grid[r][28 - c]),
-                    "horizontal snowflake asymmetry at ({r}, {c})"
-                );
-                assert_eq!(
-                    grid[r][c],
-                    flip_h(grid[6 - r][c]),
-                    "vertical snowflake asymmetry at ({r}, {c})"
+            if idx <= FROSTY_LOGO_SLOT_ROWS {
+                assert!(
+                    row.chars().all(|c| c == ' '),
+                    "logo slot/gap row {idx} must remain reserved spaces"
                 );
             }
-            assert_eq!(grid[r][29], ' ');
         }
+    }
+
+    #[test]
+    fn logo_target_rect_preserves_aspect_ratio_centers_and_snaps_to_pixels() {
+        let info = sample_info(false);
+        let (min_cols, min_lines) = info.min_grid_size();
+        // Undersized pane hides the logo cleanly (matches /resize warning screen)
+        assert!(
+            info.logo_target_rect(10.0, 20.0, min_cols - 1, min_lines, 9.0, 18.0, 1024, 1024)
+                .is_none()
+        );
+        assert!(
+            info.logo_target_rect(10.0, 20.0, min_cols, min_lines - 1, 9.0, 18.0, 1024, 1024)
+                .is_none()
+        );
+
+        let cols = min_cols + 16;
+        let lines = min_lines + 8;
+        let cell_w = 9.25;
+        let cell_h = 18.5;
+        let rect = info
+            .logo_target_rect(12.0, 34.0, cols, lines, cell_w, cell_h, 1024, 1024)
+            .expect("logo rect fits above min size");
+
+        // Pixel-snapped coordinates
+        assert_eq!(rect.x, rect.x.round());
+        assert_eq!(rect.y, rect.y.round());
+        // Square PNG inside 30x7 cells (~277.5 x 129.5 px) constrains by height and stays 1:1
+        assert_eq!(rect.w, rect.h);
+        assert!(rect.h > 0 && (rect.h as f32) <= (FROSTY_LOGO_SLOT_ROWS as f32 * cell_h).round());
+
+        // Wide 2:1 source preserves aspect ratio cleanly
+        let wide = info
+            .logo_target_rect(0.0, 0.0, cols, lines, 9.0, 18.0, 2000, 1000)
+            .expect("wide logo rect");
+        assert!((wide.w as f32 / wide.h as f32 - 2.0).abs() < 0.05);
     }
 
     #[test]
@@ -1001,7 +1158,7 @@ mod tests {
         let trimmed_hint = hint_row_text.trim();
         assert_eq!(trimmed_hint, FROSTY_HINT_TEXT);
         let leading = hint_row_text.find(FROSTY_HINT_TEXT).expect("hint present");
-        assert_eq!(leading, (cols - FROSTY_HINT_TEXT.len()) / 2);
+        assert_eq!(leading, (cols - display_width(FROSTY_HINT_TEXT)) / 2);
 
         // Shrink pane below min_cols -> renders warning above bottom hint
         let small_cols = min_cols - 6;
@@ -1079,12 +1236,12 @@ mod tests {
             assert_ne!(dark_lines, light_lines);
 
             if frame == FROSTY_TOTAL_FRAMES - 1 {
-                let top_colors = extract_truecolor_fg(&dark_lines[0]);
-                let bot_colors = extract_truecolor_fg(&dark_lines[6]);
+                let top_colors = extract_truecolor_fg(&dark_lines[8]);
+                let bot_colors = extract_truecolor_fg(&dark_lines[12]);
                 assert!(top_colors.iter().any(|&c| relative_luminance(c) > 0.70));
                 assert!(bot_colors.iter().any(|&c| relative_luminance(c) < 0.55));
             } else {
-                let dark_colors = extract_truecolor_fg(&dark_lines[0]);
+                let dark_colors = extract_truecolor_fg(&dark_lines[8]);
                 assert!(dark_colors.iter().any(|&c| relative_luminance(c) > 0.45));
             }
 
@@ -1111,5 +1268,118 @@ mod tests {
                 assert!(relative_luminance(rgb) < 0.30);
             }
         }
+    }
+
+    #[test]
+    fn frosty_pane_grid_origin_splits_subcell_remainder_symmetrically() {
+        // 100 cols * 9.0 = 900.0 inside 910.0 wide pane -> 10px remainder -> +5px offset
+        // 40 lines * 18.0 = 720.0 inside 734.0 tall pane -> 14px remainder -> +7px offset
+        let (gx, gy) = frosty_pane_grid_origin(20.0, 40.0, 910.0, 734.0, 100, 40, 9.0, 18.0);
+        assert!((gx - 25.0).abs() < f32::EPSILON);
+        assert!((gy - 47.0).abs() < f32::EPSILON);
+
+        let info = sample_info(false);
+        let logo = info
+            .logo_target_rect(gx, gy, 100, 40, 9.0, 18.0, 512, 512)
+            .expect("logo fits");
+        assert!(logo.x >= gx && logo.y >= gy);
+    }
+
+    #[test]
+    fn frosty_info_blur_enabled_respects_active_display_server() {
+        let mut x11_only_cfg = Config {
+            bg_blur_refraction: true,
+            x11_compositor_blur: true,
+            macos_liquid_glass: false,
+            ..Default::default()
+        };
+        let snap = SysSnapshot {
+            os_name: "Ubuntu 24.04".to_string(),
+            host_name: "host".to_string(),
+            cpu_percent: 10.0,
+            cpu_brand: "CPU".to_string(),
+            cpu_cores: 8,
+            ram_used_gib: 4.0,
+            ram_total_gib: 16.0,
+            ram_percent: 25.0,
+            swap_used_gib: 0.0,
+            swap_total_gib: 0.0,
+            gpu_name: "GPU".to_string(),
+            gpu_adapter_name: "GPU".to_string(),
+            gpu_util_percent: None,
+            gpu_vram_used_mib: None,
+            gpu_vram_total_mib: None,
+            gpu_temp_c: None,
+            uptime_secs: 100,
+        };
+
+        let wayland_info = FrostyInfo::from_snapshot(
+            snap.clone(),
+            &x11_only_cfg,
+            "Wayland",
+            (1200, 800),
+            "bash".to_string(),
+            1,
+            1,
+            5,
+            (36, 36),
+        );
+        assert!(!wayland_info.blur_enabled);
+
+        let x11_info = FrostyInfo::from_snapshot(
+            snap.clone(),
+            &x11_only_cfg,
+            "X11",
+            (1200, 800),
+            "bash".to_string(),
+            1,
+            1,
+            5,
+            (36, 36),
+        );
+        assert!(x11_info.blur_enabled);
+
+        // On Linux (X11/Wayland), macos_liquid_glass alone must NOT mark blur as active
+        x11_only_cfg.bg_blur_refraction = false;
+        x11_only_cfg.x11_compositor_blur = false;
+        x11_only_cfg.macos_liquid_glass = true;
+        let x11_macos_cfg = FrostyInfo::from_snapshot(
+            snap.clone(),
+            &x11_only_cfg,
+            "X11",
+            (1200, 800),
+            "bash".to_string(),
+            1,
+            1,
+            5,
+            (36, 36),
+        );
+        assert!(!x11_macos_cfg.blur_enabled);
+
+        let wayland_macos_cfg = FrostyInfo::from_snapshot(
+            snap.clone(),
+            &x11_only_cfg,
+            "Wayland",
+            (1200, 800),
+            "bash".to_string(),
+            1,
+            1,
+            5,
+            (36, 36),
+        );
+        assert!(!wayland_macos_cfg.blur_enabled);
+
+        let macos_info = FrostyInfo::from_snapshot(
+            snap,
+            &x11_only_cfg,
+            "macOS",
+            (1200, 800),
+            "zsh".to_string(),
+            1,
+            1,
+            5,
+            (36, 36),
+        );
+        assert!(macos_info.blur_enabled);
     }
 }

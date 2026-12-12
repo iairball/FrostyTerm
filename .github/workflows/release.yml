@@ -138,8 +138,17 @@ jobs:
           VERSION: ${{ needs.prepare-version.outputs.version }}
         run: |
           mkdir -p dmg_staging/FrostyTerm.app/Contents/MacOS
+          mkdir -p dmg_staging/FrostyTerm.app/Contents/Resources
           cp target/release/frostyterm dmg_staging/FrostyTerm.app/Contents/MacOS/frostyterm
           chmod +x dmg_staging/FrostyTerm.app/Contents/MacOS/frostyterm
+          mkdir -p FrostyTerm.iconset
+          for sz in 16 32 128 256 512; do
+            sips -z $sz $sz assets/frostyterm-logo.png --out "FrostyTerm.iconset/icon_${sz}x${sz}.png" >/dev/null
+            sz2=$((sz * 2))
+            sips -z $sz2 $sz2 assets/frostyterm-logo.png --out "FrostyTerm.iconset/icon_${sz}x${sz}@2x.png" >/dev/null
+          done
+          iconutil -c icns FrostyTerm.iconset -o dmg_staging/FrostyTerm.app/Contents/Resources/FrostyTerm.icns
+          rm -rf FrostyTerm.iconset
           cat <<PLIST > dmg_staging/FrostyTerm.app/Contents/Info.plist
           <?xml version="1.0" encoding="UTF-8"?>
           <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -151,6 +160,7 @@ jobs:
             <key>CFBundleVersion</key><string>${VERSION}</string>
             <key>CFBundleShortVersionString</key><string>${VERSION}</string>
             <key>CFBundleExecutable</key><string>frostyterm</string>
+            <key>CFBundleIconFile</key><string>FrostyTerm</string>
             <key>CFBundlePackageType</key><string>APPL</string>
             <key>NSHighResolutionCapable</key><true/>
           </dict>

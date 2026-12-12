@@ -41,7 +41,9 @@ where
 
     while let Some(arg) = args.next() {
         if let Some(p) = arg.strip_prefix("--config=") {
-            if !p.is_empty() {
+            if p.is_empty() {
+                eprintln!("Warning: ignoring empty value for --config=");
+            } else {
                 opts.config_path = Some(PathBuf::from(p));
             }
             continue;
@@ -50,7 +52,9 @@ where
             .strip_prefix("--working-directory=")
             .or_else(|| arg.strip_prefix("--cwd="))
         {
-            if !p.is_empty() {
+            if p.is_empty() {
+                eprintln!("Warning: ignoring empty value for {arg}");
+            } else {
                 opts.working_dir = Some(PathBuf::from(p));
             }
             continue;
@@ -76,7 +80,8 @@ where
                 if rest.len() == 1 {
                     opts.initial_command = Some(rest[0].clone());
                 } else if !rest.is_empty() {
-                    let quoted: Vec<String> = rest.iter().map(|a| shell_quote(a)).collect();
+                    let quoted: Vec<String> =
+                        rest.iter().map(|a| crate::system::shell_quote(a)).collect();
                     opts.initial_command = Some(quoted.join(" "));
                 }
                 break;
@@ -86,17 +91,6 @@ where
         }
     }
     Ok(opts)
-}
-
-fn shell_quote(arg: &str) -> String {
-    if !arg.is_empty()
-        && arg
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"@%_+=:,./-".contains(&b))
-    {
-        return arg.to_string();
-    }
-    format!("'{}'", arg.replace('\'', "'\\''"))
 }
 
 fn main() {

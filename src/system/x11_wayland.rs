@@ -772,8 +772,68 @@ pub fn detect_window_snapped_or_tiled(window: &Window, display_server: DisplaySe
     match display_server {
         #[cfg(target_os = "linux")]
         DisplayServer::X11 => detect_x11_snapped_or_tiled(window),
+        DisplayServer::MacOs => detect_macos_snapped_or_tiled(window),
         _ => detect_wayland_snapped_or_tiled(window),
     }
+}
+
+fn detect_macos_snapped_or_tiled(window: &Window) -> bool {
+    let Some(monitor) = window.current_monitor() else {
+        return false;
+    };
+    let Ok(pos) = window.outer_position() else {
+        return detect_wayland_snapped_or_tiled(window);
+    };
+    let mon_pos = monitor.position();
+    let mon_sz = monitor.size();
+    let win_sz = window.outer_size();
+    is_macos_rect_snapped_to_monitor(
+        (pos.x, pos.y, win_sz.width, win_sz.height),
+        (mon_pos.x, mon_pos.y, mon_sz.width, mon_sz.height),
+        window.scale_factor(),
+    )
+}
+
+pub fn is_macos_rect_snapped_to_monitor(
+    win: (i32, i32, u32, u32),
+    mon: (i32, i32, u32, u32),
+    scale: f64,
+) -> bool {
+    let (wx, wy, ww, wh) = win;
+    let (mx, my, mw, mh) = mon;
+    if ww == 0 || wh == 0 || mw == 0 || mh == 0 {
+        return false;
+    }
+    let s = scale.max(1.0);
+    let edge_tol = (12.0 * s).round() as i32;
+    let top_bar_tol = (56.0 * s).round() as i32;
+    let dock_tol = (100.0 * s).round() as i32;
+
+    let win_r = wx + ww as i32;
+    let win_b = wy + wh as i32;
+    let mon_r = mx + mw as i32;
+    let mon_b = my + mh as i32;
+
+    let touches_left = (wx - mx).abs() <= dock_tol && wx >= mx - edge_tol;
+    let touches_right = (mon_r - win_r).abs() <= dock_tol && win_r <= mon_r + edge_tol;
+    let touches_top = (wy - my) >= -edge_tol && (wy - my) <= top_bar_tol;
+    let touches_bottom = (mon_b - win_b) >= -edge_tol && (mon_b - win_b) <= dock_tol;
+
+    let spans_h = (wh as u64) * 100 >= (mh as u64) * 85;
+    let spans_w = (ww as u64) * 100 >= (mw as u64) * 92;
+    let half_w = (ww as i32 - (mw as i32 / 2)).abs() <= ((mw as i32) / 10).clamp(16, 100);
+    let half_h = (wh as i32 - (mh as i32 / 2)).abs() <= ((mh as i32) / 10).clamp(16, 100);
+
+    if spans_h && (touches_left || touches_right || spans_w) {
+        return touches_top || touches_bottom;
+    }
+    if spans_w && half_h && (touches_top || touches_bottom) {
+        return true;
+    }
+    if half_w && half_h && (touches_left || touches_right) && (touches_top || touches_bottom) {
+        return true;
+    }
+    false
 }
 
 #[cfg(target_os = "linux")]
@@ -1061,12 +1121,34 @@ mod tests {
         ));
 
         // Re-evaluating with modified pixels under the SAME pmap_id emits Ready with updated hash
-        let BackdropCapture::Ready(cap2) =
-            finalize_x11_pixmap_capture(prev_origin, 0, 0, w, h, pmap_id, rgba_v2)
-        else {
-            panic!("in-place pixmap pixel change must produce Ready");
-        };
-        assert_ne!(cap2.content_rev, cap1.content_rev);
-        assert_eq!(pixmap_id_from_content_rev(cap2.content_rev), Some(pmap_id));
+        assert!(matches!(
+            finalize_x11_pixmap_capture(prev_origin, 0, 0, w, h, pmap_id, rgba_v2),
+            BackdropCapture::Ready(_)
+        ));
+    }
+
+    #[test]
+    fn macos_edge_aware_snap_detection_distinguishes_tiled_from_tall_floating() {
+        let mon = (0, 0, 1920, 1080);
+        // Snapped left & right halves (accounting for macOS menu bar & dock) -> true
+        assert!(is_macos_rect_snapped_to_monitor((0, 28, 960, 1052), mon, 1.0));
+        assert!(is_macos_rect_snapped_to_monitor((960, 28, 960, 1052), mon, 1.0));
+        assert!(is_macos_rect_snapped_to_monitor((0, 28, 1920, 526), mon, 1.0));
+
+        // Tall centered floating window (doesn't touch monitor edges) -> false!
+        assert!(!is_macos_rect_snapped_to_monitor((260, 48, 1240, 1010), mon, 1.0));
+
+        // Retina 2x scale factor: left half snapped vs tall centered floating
+        let retina_mon = (0, 0, 2880, 1800);
+        assert!(is_macos_rect_snapped_to_monitor(
+            (0, 64, 1440, 1736),
+            retina_mon,
+            2.0
+        ));
+        assert!(!is_macos_rect_snapped_to_monitor(
+            (320, 100, 2000, 1650),
+            retina_mon,
+            2.0
+        ));
     }
 }

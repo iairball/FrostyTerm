@@ -11,6 +11,36 @@ use std::time::{Duration, Instant};
 
 const PROC_CACHE_TTL: Duration = Duration::from_millis(500);
 
+fn resolve_initial_shell_label(shell_pid: Option<u32>, fallback_name: &str) -> String {
+    if let Some(pid) = shell_pid {
+        #[cfg(target_os = "linux")]
+        if let Ok(comm) = fs::read_to_string(format!("/proc/{pid}/comm")) {
+            let name = comm.trim().trim_start_matches('-');
+            if !name.is_empty() {
+                return name.to_string();
+            }
+        }
+        #[cfg(target_os = "macos")]
+        if let Ok(out) = Command::new("ps")
+            .args(["-o", "comm=", "-p", &pid.to_string()])
+            .output()
+            && out.status.success()
+        {
+            let comm = String::from_utf8_lossy(&out.stdout);
+            if let Some(base) = Path::new(comm.trim())
+                .file_name()
+                .and_then(|n| n.to_str())
+            {
+                let clean = base.trim_start_matches('-');
+                if !clean.is_empty() {
+                    return clean.to_string();
+                }
+            }
+        }
+    }
+    fallback_name.trim_start_matches('-').to_string()
+}
+
 #[derive(Default)]
 struct PtyProcCache {
     cmdline: Option<(Option<u32>, Instant, Option<String>)>,
@@ -62,7 +92,7 @@ pub struct PtyHandle {
     pub master: Box<dyn MasterPty + Send>,
     pub writer: Box<dyn Write + Send>,
     pub shell_pid: Option<u32>,
-    shell_name: String,
+    cached_shell_label: String,
     child: Option<Box<dyn portable_pty::Child + Send + Sync>>,
     proc_cache: Mutex<PtyProcCache>,
 }
@@ -173,11 +203,13 @@ impl PtyHandle {
             })
             .map_err(|e| format!("Failed spawning reader thread: {e}"))?;
 
+        let cached_shell_label = resolve_initial_shell_label(shell_pid, &shell_name);
+
         Ok(Self {
             master: pair.master,
             writer,
             shell_pid,
-            shell_name,
+            cached_shell_label,
             child: Some(child),
             proc_cache: Mutex::new(PtyProcCache::default()),
         })
@@ -185,33 +217,7 @@ impl PtyHandle {
 
     /// Returns the short executable name of the active shell (e.g. `"bash"`, `"zsh"`).
     pub fn shell_label(&self) -> String {
-        if let Some(pid) = self.shell_pid {
-            #[cfg(target_os = "linux")]
-            if let Ok(comm) = fs::read_to_string(format!("/proc/{pid}/comm")) {
-                let name = comm.trim().trim_start_matches('-');
-                if !name.is_empty() {
-                    return name.to_string();
-                }
-            }
-            #[cfg(target_os = "macos")]
-            if let Ok(out) = Command::new("ps")
-                .args(["-o", "comm=", "-p", &pid.to_string()])
-                .output()
-                && out.status.success()
-            {
-                let comm = String::from_utf8_lossy(&out.stdout);
-                if let Some(base) = Path::new(comm.trim())
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                {
-                    let clean = base.trim_start_matches('-');
-                    if !clean.is_empty() {
-                        return clean.to_string();
-                    }
-                }
-            }
-        }
-        self.shell_name.trim_start_matches('-').to_string()
+        self.cached_shell_label.clone()
     }
 
     pub fn shell_kind(&self) -> ShellKind {

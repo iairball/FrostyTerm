@@ -2,7 +2,7 @@ pub mod text;
 
 use crate::config::{CaretShape, Config, relative_luminance};
 use crate::terminal::links::DetectedLink;
-use crate::terminal::{Pane, PaneId, RectPx, SplitDivider};
+use crate::terminal::{Pane, PaneId, RectPx, SearchMatch, SplitDivider};
 use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::index::{Column, Line, Point};
 use alacritty_terminal::term::cell::Flags;
@@ -44,6 +44,31 @@ struct FrameUniforms {
     size_px: [f32; 2],
     border_radius: f32,
     clip_inset: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct PillGlassUniforms {
+    pill_rect_px: [f32; 4],
+    bg_color: [f32; 4],
+    accent_color: [f32; 4],
+    gradient_color: [f32; 4],
+    surface_size_px: [f32; 2],
+    border_radius_px: f32,
+    opacity: f32,
+    blur_strength: f32,
+    refraction_strength: f32,
+    grain_amount: f32,
+    is_light: f32,
+}
+
+struct PillSceneTargets {
+    width: u32,
+    height: u32,
+    _tex: wgpu::Texture,
+    view: wgpu::TextureView,
+    blit_bind_group: wgpu::BindGroup,
+    pill_glass_bind_group: wgpu::BindGroup,
 }
 
 #[repr(C)]
@@ -90,6 +115,16 @@ impl QuadInstance {
             _pad: [0; 3],
         }
     }
+
+    fn premul_image(x: f32, y: f32, w: f32, h: f32, alpha: f32) -> Self {
+        Self {
+            rect: [x, y, w, h],
+            uv: [0.0, 0.0, 1.0, 1.0],
+            color: [1.0, 1.0, 1.0, alpha],
+            mode: 3,
+            _pad: [0; 3],
+        }
+    }
 }
 
 struct CachedGpuImage {
@@ -110,6 +145,8 @@ pub struct GpuContext {
     image_sampler: wgpu::Sampler,
     atlas_texture: wgpu::Texture,
     atlas_bind_group: wgpu::BindGroup,
+    frosty_logo_source: Option<(u32, u32, Vec<u8>)>,
+    frosty_logo_decode_attempted: bool,
 }
 
 impl GpuContext {
@@ -228,10 +265,22 @@ impl GpuContext {
             image_sampler,
             atlas_texture,
             atlas_bind_group,
+            frosty_logo_source: None,
+            frosty_logo_decode_attempted: false,
         };
 
         let win_renderer = WindowRenderer::from_existing_surface(&gpu, window, surface)?;
         Ok((gpu, win_renderer))
+    }
+
+    fn ensure_frosty_logo_source(&mut self) -> Option<(u32, u32, &[u8])> {
+        if !self.frosty_logo_decode_attempted {
+            self.frosty_logo_source = crate::system::decode_embedded_logo_rgba();
+            self.frosty_logo_decode_attempted = true;
+        }
+        self.frosty_logo_source
+            .as_ref()
+            .map(|(w, h, rgba)| (*w, *h, rgba.as_slice()))
     }
 }
 
@@ -290,6 +339,11 @@ pub struct WindowRenderer {
     instance_capacity: usize,
 
     image_cache: HashMap<(PaneId, u32), CachedGpuImage>,
+    frosty_logo_cache: HashMap<(u32, u32), CachedGpuImage>,
+    pill_glass_pipeline: wgpu::RenderPipeline,
+    pill_glass_uniform_buf: wgpu::Buffer,
+    pill_glass_bgl: wgpu::BindGroupLayout,
+    pill_scene_targets: Option<PillSceneTargets>,
     pub needs_reconfigure: bool,
 }
 
@@ -722,6 +776,97 @@ impl WindowRenderer {
                 cache: None,
             });
 
+        let pill_glass_shader = gpu
+            .device
+            .create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("pill_glass_shader"),
+                source: wgpu::ShaderSource::Wgsl(include_str!("pill_glass.wgsl").into()),
+            });
+        let pill_glass_uniform_buf = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("pill_glass_uniforms"),
+            size: std::mem::size_of::<PillGlassUniforms>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let pill_glass_bgl =
+            gpu.device
+                .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                    label: Some("pill_glass_bgl"),
+                    entries: &[
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 0,
+                            visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                            ty: wgpu::BindingType::Buffer {
+                                ty: wgpu::BufferBindingType::Uniform,
+                                has_dynamic_offset: false,
+                                min_binding_size: None,
+                            },
+                            count: None,
+                        },
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 1,
+                            visibility: wgpu::ShaderStages::FRAGMENT,
+                            ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                            count: None,
+                        },
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 2,
+                            visibility: wgpu::ShaderStages::FRAGMENT,
+                            ty: wgpu::BindingType::Texture {
+                                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                                view_dimension: wgpu::TextureViewDimension::D2,
+                                multisampled: false,
+                            },
+                            count: None,
+                        },
+                    ],
+                });
+        let pill_glass_layout =
+            gpu.device
+                .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                    label: Some("pill_glass_pipeline_layout"),
+                    bind_group_layouts: &[Some(&pill_glass_bgl)],
+                    immediate_size: 0,
+                });
+        let pill_glass_pipeline =
+            gpu.device
+                .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some("pill_glass_pipeline"),
+                    layout: Some(&pill_glass_layout),
+                    vertex: wgpu::VertexState {
+                        module: &pill_glass_shader,
+                        entry_point: Some("vs_main"),
+                        buffers: &[],
+                        compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    },
+                    primitive: wgpu::PrimitiveState::default(),
+                    depth_stencil: None,
+                    multisample: wgpu::MultisampleState::default(),
+                    fragment: Some(wgpu::FragmentState {
+                        module: &pill_glass_shader,
+                        entry_point: Some("fs_main"),
+                        targets: &[Some(wgpu::ColorTargetState {
+                            format,
+                            blend: Some(wgpu::BlendState {
+                                color: wgpu::BlendComponent {
+                                    src_factor: wgpu::BlendFactor::One,
+                                    dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+                                    operation: wgpu::BlendOperation::Add,
+                                },
+                                alpha: wgpu::BlendComponent {
+                                    src_factor: wgpu::BlendFactor::OneMinusDstAlpha,
+                                    dst_factor: wgpu::BlendFactor::One,
+                                    operation: wgpu::BlendOperation::Add,
+                                },
+                            }),
+                            write_mask: wgpu::ColorWrites::ALL,
+                        })],
+                        compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    }),
+                    multiview_mask: None,
+                    cache: None,
+                });
+
         let instance_capacity = 4096;
         let instance_buf = gpu.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("term_instances"),
@@ -753,6 +898,11 @@ impl WindowRenderer {
             instance_buf,
             instance_capacity,
             image_cache: HashMap::new(),
+            frosty_logo_cache: HashMap::new(),
+            pill_glass_pipeline,
+            pill_glass_uniform_buf,
+            pill_glass_bgl,
+            pill_scene_targets: None,
             needs_reconfigure: false,
         })
     }
@@ -885,6 +1035,7 @@ impl WindowRenderer {
                 self.egui_msaa_samples,
             ));
         }
+        self.pill_scene_targets = None;
         self.needs_reconfigure = false;
     }
 
@@ -893,6 +1044,7 @@ impl WindowRenderer {
         &mut self,
         gpu: &mut GpuContext,
         cfg: &Config,
+        display_server: crate::system::x11_wayland::DisplayServer,
         scale_factor: f32,
         egui_pixels_per_point: f32,
         dt: f32,
@@ -905,6 +1057,8 @@ impl WindowRenderer {
         active_pane_id: PaneId,
         panes: &mut HashMap<PaneId, Pane>,
         hovered_link: Option<(PaneId, &DetectedLink)>,
+        search_highlights: Option<(PaneId, &[SearchMatch], usize)>,
+        search_bar_rect_px: Option<[f32; 4]>,
         metrics: &CellMetrics,
         egui_primitives: &[egui::ClippedPrimitive],
         egui_textures_delta: &mut egui::TexturesDelta,
@@ -920,15 +1074,13 @@ impl WindowRenderer {
         let w_px = self.config.width as f32;
         let h_px = self.config.height as f32;
         let effective_border_radius = cfg.effective_border_radius(is_snapped_or_tiled);
-        let native_liquid_glass =
-            cfg!(target_os = "macos") && cfg.effective_macos_liquid_glass(is_snapped_or_tiled);
+        let (native_liquid_glass, blur_refraction_active) =
+            resolve_glass_pipeline_modes(display_server, cfg, is_snapped_or_tiled);
         let effective_opacity = effective_glass_fill_opacity(
             cfg.effective_opacity(is_snapped_or_tiled),
             native_liquid_glass,
             cfg.is_light_theme(),
         );
-        let blur_refraction_active =
-            !native_liquid_glass && cfg.effective_blur_refraction(is_snapped_or_tiled);
         let has_backdrop = blur_refraction_active && self.backdrop_tex.is_some();
 
         let backdrop_uv_rect = compute_backdrop_uv_rect(
@@ -987,7 +1139,8 @@ impl WindowRenderer {
         let mut bg_quads: Vec<QuadInstance> = Vec::with_capacity(1024);
         let mut glyph_quads: Vec<QuadInstance> = Vec::with_capacity(2048);
         let mut overlay_quads: Vec<QuadInstance> = Vec::with_capacity(64);
-        let mut image_draws: Vec<((PaneId, u32), QuadInstance)> = Vec::new();
+        let mut image_draws: Vec<(RectPx, (PaneId, u32), QuadInstance)> = Vec::new();
+        let mut frosty_logo_draws: Vec<(RectPx, (u32, u32), QuadInstance)> = Vec::new();
 
         // Split dividers
         let acc = rgb_to_vec4(cfg.accent_color, 0.38);
@@ -1031,6 +1184,14 @@ impl WindowRenderer {
             }
 
             let link_for_pane = hovered_link.and_then(|(id, l)| if id == pane_id { Some(l) } else { None });
+            let search_for_pane =
+                search_highlights.and_then(|(id, matches, cur)| {
+                    if id == pane_id {
+                        Some((matches, cur))
+                    } else {
+                        None
+                    }
+                });
             build_pane_quads(
                 pane_id,
                 pane,
@@ -1043,6 +1204,7 @@ impl WindowRenderer {
                 is_active && window_focused,
                 native_liquid_glass,
                 link_for_pane,
+                search_for_pane,
                 &mut gpu.text_engine,
                 &mut bg_quads,
                 &mut glyph_quads,
@@ -1058,64 +1220,94 @@ impl WindowRenderer {
                     .get(&cache_key)
                     .is_none_or(|c| c.revision != img.revision);
                 if needs_upload {
-                    let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
-                        label: Some("inline_gfx"),
-                        size: wgpu::Extent3d {
-                            width: img.width_px,
-                            height: img.height_px,
-                            depth_or_array_layers: 1,
-                        },
-                        mip_level_count: 1,
-                        sample_count: 1,
-                        dimension: wgpu::TextureDimension::D2,
-                        format: wgpu::TextureFormat::Rgba8Unorm,
-                        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                        view_formats: &[],
-                    });
-                    gpu.queue.write_texture(
-                        wgpu::TexelCopyTextureInfo {
-                            texture: &texture,
-                            mip_level: 0,
-                            origin: wgpu::Origin3d::ZERO,
-                            aspect: wgpu::TextureAspect::All,
-                        },
-                        &img.rgba,
-                        wgpu::TexelCopyBufferLayout {
-                            offset: 0,
-                            bytes_per_row: Some(img.width_px * 4),
-                            rows_per_image: Some(img.height_px),
-                        },
-                        wgpu::Extent3d {
-                            width: img.width_px,
-                            height: img.height_px,
-                            depth_or_array_layers: 1,
-                        },
-                    );
-                    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-                    let bg = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                        label: Some("inline_gfx_bg"),
-                        layout: &gpu.tex_bind_group_layout,
-                        entries: &[
-                            wgpu::BindGroupEntry {
-                                binding: 0,
-                                resource: wgpu::BindingResource::Sampler(&gpu.image_sampler),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 1,
-                                resource: wgpu::BindingResource::TextureView(&view),
-                            },
-                        ],
-                    });
                     self.image_cache.insert(
                         cache_key,
-                        CachedGpuImage {
-                            revision: img.revision,
-                            _texture: texture,
-                            bind_group: bg,
-                        },
+                        create_cached_gpu_image(
+                            gpu,
+                            "inline_gfx",
+                            img.width_px,
+                            img.height_px,
+                            &img.rgba,
+                            img.revision,
+                        ),
                     );
                 }
             }
+
+            // Collect dedicated transparent PNG logo quad when `/frosty` is active on this pane
+            if let Some(view) = pane.frosty_view.as_ref()
+                && let Some((src_w, src_h, _)) = gpu.ensure_frosty_logo_source()
+            {
+                let (grid_x, grid_y) = crate::system::frosty_fetch::frosty_pane_grid_origin(
+                    rect.x,
+                    rect.y,
+                    rect.w,
+                    rect.h,
+                    pane.cols,
+                    pane.lines,
+                    metrics.cell_w,
+                    metrics.cell_h,
+                );
+                if let Some(logo_rect) = view.info.logo_target_rect(
+                    grid_x,
+                    grid_y,
+                    pane.cols,
+                    pane.lines,
+                    metrics.cell_w,
+                    metrics.cell_h,
+                    src_w,
+                    src_h,
+                ) {
+                    frosty_logo_draws.push((
+                        rect,
+                        (logo_rect.w, logo_rect.h),
+                        QuadInstance::premul_image(
+                            logo_rect.x,
+                            logo_rect.y,
+                            logo_rect.w as f32,
+                            logo_rect.h as f32,
+                            pane.frosty_logo_alpha(),
+                        ),
+                    ));
+                }
+            }
+        }
+
+        // Upload & retain downscaled premultiplied `/frosty` logo textures only while in use
+        if frosty_logo_draws.is_empty() {
+            self.frosty_logo_cache.clear();
+        } else {
+            let mut active_sizes: Vec<(u32, u32)> = Vec::with_capacity(frosty_logo_draws.len());
+            for &(_, size_key, _) in &frosty_logo_draws {
+                if !active_sizes.contains(&size_key) {
+                    active_sizes.push(size_key);
+                }
+                if !self.frosty_logo_cache.contains_key(&size_key)
+                    && let Some((src_w, src_h, src_rgba)) = gpu.frosty_logo_source.as_ref()
+                {
+                    let premul = crate::system::resample_rgba_premultiplied(
+                        *src_w,
+                        *src_h,
+                        src_rgba,
+                        size_key.0,
+                        size_key.1,
+                        true,
+                    );
+                    self.frosty_logo_cache.insert(
+                        size_key,
+                        create_cached_gpu_image(
+                            gpu,
+                            "frosty_logo",
+                            size_key.0,
+                            size_key.1,
+                            &premul,
+                            1,
+                        ),
+                    );
+                }
+            }
+            self.frosty_logo_cache
+                .retain(|size_key, _| active_sizes.contains(size_key));
         }
 
         // Prune GPU textures for closed panes or evicted inline graphics images
@@ -1131,19 +1323,27 @@ impl WindowRenderer {
         let bg_count = bg_quads.len() as u32;
         let glyph_start = bg_count;
         let glyph_count = glyph_quads.len() as u32;
-        let overlay_start = glyph_start + glyph_count;
+        let images_start = glyph_start + glyph_count;
+        let frosty_logo_start = images_start + image_draws.len() as u32;
+        let overlay_start = frosty_logo_start + frosty_logo_draws.len() as u32;
         let overlay_count = overlay_quads.len() as u32;
-        let images_start = overlay_start + overlay_count;
 
         let mut all_instances = Vec::with_capacity(
-            bg_quads.len() + glyph_quads.len() + overlay_quads.len() + image_draws.len(),
+            bg_quads.len()
+                + glyph_quads.len()
+                + image_draws.len()
+                + frosty_logo_draws.len()
+                + overlay_quads.len(),
         );
         all_instances.extend(bg_quads);
         all_instances.extend(glyph_quads);
-        all_instances.extend(overlay_quads);
-        for (_, q) in &image_draws {
+        for (_, _, q) in &image_draws {
             all_instances.push(*q);
         }
+        for (_, _, q) in &frosty_logo_draws {
+            all_instances.push(*q);
+        }
+        all_instances.extend(overlay_quads);
 
         if all_instances.len() > self.instance_capacity {
             self.instance_capacity = all_instances.len().next_power_of_two();
@@ -1205,12 +1405,61 @@ impl WindowRenderer {
             &screen_desc,
         );
 
+        // Prepare offscreen scene target only when the refracted find pill is visible
+        if let Some(pill_rect) = search_bar_rect_px {
+            let needs_new = self
+                .pill_scene_targets
+                .as_ref()
+                .is_none_or(|t| t.width != self.config.width || t.height != self.config.height);
+            if needs_new {
+                self.pill_scene_targets = Some(create_pill_scene_targets(
+                    &gpu.device,
+                    &self.egui_blit_bgl,
+                    &self.pill_glass_bgl,
+                    &self.pill_glass_uniform_buf,
+                    &self.backdrop_sampler,
+                    self.config.format,
+                    self.config.width,
+                    self.config.height,
+                ));
+            }
+            let pill_uniforms = PillGlassUniforms {
+                pill_rect_px: pill_rect,
+                bg_color: rgb_to_vec4(cfg.bg_color, 1.0),
+                accent_color: rgb_to_vec4(cfg.accent_color, 1.0),
+                gradient_color: rgb_to_vec4(cfg.gradient_color, 1.0),
+                surface_size_px: [w_px, h_px],
+                border_radius_px: cfg.find_bar_border_radius.clamp(0.0, 24.0) * scale_factor,
+                opacity: cfg.find_bar_opacity,
+                blur_strength: cfg.find_bar_blur,
+                refraction_strength: cfg.find_bar_refraction,
+                grain_amount: if cfg.glass_grain {
+                    cfg.grain_intensity
+                } else {
+                    0.0
+                },
+                is_light: if cfg.is_light_theme() { 1.0 } else { 0.0 },
+            };
+            gpu.queue.write_buffer(
+                &self.pill_glass_uniform_buf,
+                0,
+                bytemuck::bytes_of(&pill_uniforms),
+            );
+        } else {
+            self.pill_scene_targets = None;
+        }
+
+        let scene_target_view: &wgpu::TextureView = self
+            .pill_scene_targets
+            .as_ref()
+            .map_or(&target_view, |s| &s.view);
+
         // Pass 1: Rounded frosted glass background + gradient + grain + inset accent outline
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("glass_pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &target_view,
+                    view: scene_target_view,
                     resolve_target: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
@@ -1233,7 +1482,7 @@ impl WindowRenderer {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("term_pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &target_view,
+                    view: scene_target_view,
                     resolve_target: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Load,
@@ -1257,17 +1506,94 @@ impl WindowRenderer {
             if glyph_count > 0 {
                 pass.draw(0..6, glyph_start..glyph_start + glyph_count);
             }
-            // Inline Kitty/Sixel images
-            for (idx, (cache_key, _)) in image_draws.iter().enumerate() {
-                if let Some(cached) = self.image_cache.get(cache_key) {
+            // Inline Kitty/Sixel images, strictly clipped per pane
+            for (idx, (pane_rect, cache_key, _)) in image_draws.iter().enumerate() {
+                if let Some(cached) = self.image_cache.get(cache_key)
+                    && let Some((sx, sy, sw, sh)) =
+                        clamp_scissor_rect(*pane_rect, self.config.width, self.config.height)
+                {
+                    pass.set_scissor_rect(sx, sy, sw, sh);
                     pass.set_bind_group(1, &cached.bind_group, &[]);
                     let inst_idx = images_start + idx as u32;
                     pass.draw(0..6, inst_idx..inst_idx + 1);
                 }
             }
+            // Dedicated `/frosty` transparent PNG logo quads, strictly clipped per pane
+            for (idx, (pane_rect, size_key, _)) in frosty_logo_draws.iter().enumerate() {
+                if let Some(cached) = self.frosty_logo_cache.get(size_key)
+                    && let Some((sx, sy, sw, sh)) =
+                        clamp_scissor_rect(*pane_rect, self.config.width, self.config.height)
+                {
+                    pass.set_scissor_rect(sx, sy, sw, sh);
+                    pass.set_bind_group(1, &cached.bind_group, &[]);
+                    let inst_idx = frosty_logo_start + idx as u32;
+                    pass.draw(0..6, inst_idx..inst_idx + 1);
+                }
+            }
+            if !image_draws.is_empty() || !frosty_logo_draws.is_empty() {
+                pass.set_scissor_rect(0, 0, self.config.width, self.config.height);
+            }
             if overlay_count > 0 {
                 pass.set_bind_group(1, &gpu.atlas_bind_group, &[]);
                 pass.draw(0..6, overlay_start..overlay_start + overlay_count);
+            }
+        }
+
+        // Pass 2.5: Blit captured window+text scene & draw refracted frosted find pill
+        if let (Some(pill_rect), Some(scene)) =
+            (search_bar_rect_px, self.pill_scene_targets.as_ref())
+        {
+            {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("pill_scene_blit_pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &target_view,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                            store: wgpu::StoreOp::Store,
+                        },
+                        depth_slice: None,
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                pass.set_pipeline(&self.egui_blit_pipeline);
+                pass.set_bind_group(0, &scene.blit_bind_group, &[]);
+                pass.draw(0..3, 0..1);
+            }
+            if let Some((sx, sy, sw, sh)) = clamp_scissor_rect(
+                RectPx {
+                    x: pill_rect[0] - 2.0,
+                    y: pill_rect[1] - 2.0,
+                    w: pill_rect[2] + 4.0,
+                    h: pill_rect[3] + 4.0,
+                },
+                self.config.width,
+                self.config.height,
+            ) {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("pill_glass_pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &target_view,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Load,
+                            store: wgpu::StoreOp::Store,
+                        },
+                        depth_slice: None,
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                pass.set_scissor_rect(sx, sy, sw, sh);
+                pass.set_pipeline(&self.pill_glass_pipeline);
+                pass.set_bind_group(0, &scene.pill_glass_bind_group, &[]);
+                pass.draw(0..3, 0..1);
             }
         }
 
@@ -1478,6 +1804,22 @@ pub fn effective_cell_bg_alpha(native_liquid_glass: bool) -> f32 {
     if native_liquid_glass { 0.78 } else { 0.92 }
 }
 
+/// Resolves `(native_liquid_glass, blur_refraction_active)` gated strictly to the active display
+/// server so shared `config.toml` values never activate X11 blur on Wayland/macOS or macOS glass
+/// on Linux.
+pub fn resolve_glass_pipeline_modes(
+    display_server: crate::system::x11_wayland::DisplayServer,
+    cfg: &Config,
+    is_snapped_or_tiled: bool,
+) -> (bool, bool) {
+    let native_liquid_glass = display_server == crate::system::x11_wayland::DisplayServer::MacOs
+        && cfg.effective_macos_liquid_glass(is_snapped_or_tiled);
+    let blur_refraction_active = display_server == crate::system::x11_wayland::DisplayServer::X11
+        && !native_liquid_glass
+        && cfg.effective_blur_refraction(is_snapped_or_tiled);
+    (native_liquid_glass, blur_refraction_active)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_pane_quads(
     pane_id: PaneId,
@@ -1491,17 +1833,13 @@ fn build_pane_quads(
     is_focused_pane: bool,
     native_liquid_glass: bool,
     hovered_link: Option<&DetectedLink>,
+    search_for_pane: Option<(&[SearchMatch], usize)>,
     text_engine: &mut TextEngine,
     bg_quads: &mut Vec<QuadInstance>,
     glyph_quads: &mut Vec<QuadInstance>,
     overlay_quads: &mut Vec<QuadInstance>,
-    image_draws: &mut Vec<((PaneId, u32), QuadInstance)>,
+    image_draws: &mut Vec<(RectPx, (PaneId, u32), QuadInstance)>,
 ) {
-    let origin_x = rect.x.round();
-    let origin_y = rect.y.round();
-    let cell_w = metrics.cell_w;
-    let cell_h = metrics.cell_h;
-
     let content = pane.term.renderable_content();
     let display_offset = content.display_offset;
     let selection = content.selection;
@@ -1509,6 +1847,22 @@ fn build_pane_quads(
     let cursor = content.cursor;
     let total_screen_lines = pane.term.screen_lines();
     let cols = pane.term.columns();
+    let cell_w = metrics.cell_w;
+    let cell_h = metrics.cell_h;
+    let (origin_x, origin_y) = if pane.has_frosty_view() {
+        crate::system::frosty_fetch::frosty_pane_grid_origin(
+            rect.x,
+            rect.y,
+            rect.w,
+            rect.h,
+            cols,
+            total_screen_lines,
+            cell_w,
+            cell_h,
+        )
+    } else {
+        (rect.x.round(), rect.y.round())
+    };
 
     // Collect viewport cells indexed by [row][col]
     #[derive(Clone)]
@@ -1599,8 +1953,19 @@ fn build_pane_quads(
     }
 
     // 1) Cell backgrounds, underlines, strikethroughs, and contiguous shaped text runs
+    let danger_rgb = if cfg.is_light_theme() {
+        ensure_readable_on_light(cfg.palette[1], cfg.bg_color, cfg.palette[1])
+    } else {
+        cfg.palette[1]
+    };
+    let danger_tick = rgb_to_vec4(danger_rgb, 0.90);
+    let tick_w = (2.5 * scale_factor).max(2.0);
+    let match_bg = rgb_to_vec4(cfg.accent_color, 0.28);
+    let current_match_bg = rgb_to_vec4(cfg.accent_color, 0.56);
+
     for (row_idx, row) in rows.iter().enumerate() {
         let y = origin_y + row_idx as f32 * cell_h;
+        let grid_line = row_idx as i32 - display_offset as i32;
 
         // Background rects (coalesced horizontally)
         let mut col = 0;
@@ -1620,6 +1985,42 @@ fn build_pane_quads(
                 ));
             }
             col += 1;
+        }
+
+        // In-terminal search match highlight quads
+        if let Some((matches, current_idx)) = search_for_pane {
+            for (m_idx, m) in matches.iter().enumerate() {
+                if m.grid_line == grid_line {
+                    let span = (m.end_col_inclusive.saturating_sub(m.start_col) + 1) as f32;
+                    let fill = if m_idx == current_idx {
+                        current_match_bg
+                    } else {
+                        match_bg
+                    };
+                    bg_quads.push(QuadInstance::solid(
+                        origin_x + m.start_col as f32 * cell_w,
+                        y,
+                        span * cell_w,
+                        cell_h,
+                        fill,
+                    ));
+                }
+            }
+        }
+
+        // OSC-133 failed command gutter indicator tick along left edge
+        if pane
+            .prompt_marks
+            .iter()
+            .any(|m| m.grid_line == grid_line && m.exit_code.is_some_and(|c| c != 0))
+        {
+            overlay_quads.push(QuadInstance::solid(
+                origin_x,
+                y + 2.0,
+                tick_w,
+                (cell_h - 4.0).max(2.0),
+                danger_tick,
+            ));
         }
 
         // Hovered clickable link underline
@@ -1744,6 +2145,7 @@ fn build_pane_quads(
         let px_x = origin_x + p.anchor_col as f32 * cell_w;
         let px_y = origin_y + vp_row as f32 * cell_h;
         image_draws.push((
+            rect,
             (pane_id, p.image_id),
             QuadInstance::image(px_x, px_y, p.pixel_w as f32, p.pixel_h as f32),
         ));
@@ -1991,6 +2393,153 @@ fn extract_grid_line_and_osc8(
         None
     };
     (chars, osc8)
+}
+
+fn clamp_scissor_rect(
+    rect: RectPx,
+    surf_w: u32,
+    surf_h: u32,
+) -> Option<(u32, u32, u32, u32)> {
+    if surf_w == 0 || surf_h == 0 {
+        return None;
+    }
+    let x0 = rect.x.floor().clamp(0.0, surf_w as f32) as u32;
+    let y0 = rect.y.floor().clamp(0.0, surf_h as f32) as u32;
+    let x1 = (rect.x + rect.w).ceil().clamp(0.0, surf_w as f32) as u32;
+    let y1 = (rect.y + rect.h).ceil().clamp(0.0, surf_h as f32) as u32;
+    if x1 <= x0 || y1 <= y0 {
+        return None;
+    }
+    Some((x0, y0, x1 - x0, y1 - y0))
+}
+
+fn create_cached_gpu_image(
+    gpu: &GpuContext,
+    label: &str,
+    width_px: u32,
+    height_px: u32,
+    rgba: &[u8],
+    revision: u64,
+) -> CachedGpuImage {
+    let w = width_px.max(1);
+    let h = height_px.max(1);
+    let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(label),
+        size: wgpu::Extent3d {
+            width: w,
+            height: h,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    gpu.queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: &texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        rgba,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(w * 4),
+            rows_per_image: Some(h),
+        },
+        wgpu::Extent3d {
+            width: w,
+            height: h,
+            depth_or_array_layers: 1,
+        },
+    );
+    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+    let bg = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some(label),
+        layout: &gpu.tex_bind_group_layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::Sampler(&gpu.image_sampler),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::TextureView(&view),
+            },
+        ],
+    });
+    CachedGpuImage {
+        revision,
+        _texture: texture,
+        bind_group: bg,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn create_pill_scene_targets(
+    device: &wgpu::Device,
+    egui_blit_bgl: &wgpu::BindGroupLayout,
+    pill_glass_bgl: &wgpu::BindGroupLayout,
+    pill_glass_uniform_buf: &wgpu::Buffer,
+    sampler: &wgpu::Sampler,
+    format: wgpu::TextureFormat,
+    width: u32,
+    height: u32,
+) -> PillSceneTargets {
+    let w = width.max(1);
+    let h = height.max(1);
+    let tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("pill_scene_tex"),
+        size: wgpu::Extent3d {
+            width: w,
+            height: h,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+    });
+    let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+    let blit_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("pill_scene_blit_bg"),
+        layout: egui_blit_bgl,
+        entries: &[wgpu::BindGroupEntry {
+            binding: 0,
+            resource: wgpu::BindingResource::TextureView(&view),
+        }],
+    });
+    let pill_glass_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("pill_glass_bg"),
+        layout: pill_glass_bgl,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: pill_glass_uniform_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::Sampler(sampler),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: wgpu::BindingResource::TextureView(&view),
+            },
+        ],
+    });
+    PillSceneTargets {
+        width: w,
+        height: h,
+        _tex: tex,
+        view,
+        blit_bind_group,
+        pill_glass_bind_group,
+    }
 }
 
 fn ensure_readable_on_light(fg: [u8; 3], bg: [u8; 3], fallback_fg: [u8; 3]) -> [u8; 3] {
@@ -2307,6 +2856,8 @@ mod tests {
     fn glass_uniforms_matches_wgsl_16_byte_alignment() {
         assert_eq!(std::mem::size_of::<GlassUniforms>(), 128);
         assert_eq!(std::mem::size_of::<GlassUniforms>() % 16, 0);
+        assert_eq!(std::mem::size_of::<PillGlassUniforms>(), 96);
+        assert_eq!(std::mem::size_of::<PillGlassUniforms>() % 16, 0);
     }
 
     #[test]
@@ -2355,5 +2906,80 @@ mod tests {
         // Hovering outside the hyperlink yields None
         let (_, outside) = extract_grid_line_and_osc8(term.grid(), 40, 0, 2);
         assert_eq!(outside, None);
+    }
+
+    #[test]
+    fn clamp_scissor_rect_clips_inline_images_within_pane_and_surface() {
+        // Split pane inside 1200x800 surface
+        let pane_rect = RectPx {
+            x: 610.2,
+            y: 48.6,
+            w: 580.4,
+            h: 740.0,
+        };
+        let (sx, sy, sw, sh) = clamp_scissor_rect(pane_rect, 1200, 800).expect("valid rect");
+        assert_eq!(sx, 610);
+        assert_eq!(sy, 48);
+        assert_eq!(sx + sw, 1191);
+        assert_eq!(sy + sh, 789);
+        assert!(sx + sw <= 1200 && sy + sh <= 800);
+
+        // Rect extending past surface right/bottom clamps strictly to surface bounds
+        let overflow = RectPx {
+            x: 900.0,
+            y: 700.0,
+            w: 500.0,
+            h: 300.0,
+        };
+        assert_eq!(
+            clamp_scissor_rect(overflow, 1200, 800),
+            Some((900, 700, 300, 100))
+        );
+
+        // Off-surface / zero-area rect yields None
+        let offscreen = RectPx {
+            x: 1300.0,
+            y: 0.0,
+            w: 100.0,
+            h: 100.0,
+        };
+        assert_eq!(clamp_scissor_rect(offscreen, 1200, 800), None);
+    }
+
+    #[test]
+    fn glass_pipeline_modes_respect_display_server_gating() {
+        use crate::system::x11_wayland::DisplayServer;
+
+        let cfg = Config {
+            bg_blur_refraction: true,
+            macos_liquid_glass: true,
+            ..Default::default()
+        };
+
+        assert_eq!(
+            resolve_glass_pipeline_modes(DisplayServer::X11, &cfg, false),
+            (false, true)
+        );
+        assert_eq!(
+            resolve_glass_pipeline_modes(DisplayServer::Wayland, &cfg, false),
+            (false, false)
+        );
+        assert_eq!(
+            resolve_glass_pipeline_modes(DisplayServer::MacOs, &cfg, false),
+            (true, false)
+        );
+        assert_eq!(
+            resolve_glass_pipeline_modes(DisplayServer::Other, &cfg, false),
+            (false, false)
+        );
+        // Snapped window disables both when opaque_when_snapped is true
+        assert_eq!(
+            resolve_glass_pipeline_modes(DisplayServer::X11, &cfg, true),
+            (false, false)
+        );
+        assert_eq!(
+            resolve_glass_pipeline_modes(DisplayServer::MacOs, &cfg, true),
+            (false, false)
+        );
     }
 }

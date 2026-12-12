@@ -1,11 +1,20 @@
 const MAX_GFX_BUFFER: usize = 32 * 1024 * 1024;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Osc133Mark {
+    PromptStart,
+    PromptEnd,
+    CommandStart,
+    CommandFinished(Option<i32>),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StreamChunk {
     TerminalBytes(Vec<u8>),
     KittyApc(String),
     SixelDcs(Vec<u8>),
     Osc7Cwd(String),
+    Osc133(Osc133Mark),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -207,7 +216,7 @@ impl PtyStreamPreprocessor {
                 ParserState::Osc => {
                     normal_bytes.push(b);
                     if b == 0x07 {
-                        self.maybe_emit_osc7(&mut chunks);
+                        self.maybe_emit_osc(&mut chunks);
                         self.state = ParserState::Normal;
                     } else if b == 0x1b {
                         self.state = ParserState::OscEsc;
@@ -218,7 +227,7 @@ impl PtyStreamPreprocessor {
                 ParserState::OscEsc => {
                     normal_bytes.push(b);
                     if b == b'\\' {
-                        self.maybe_emit_osc7(&mut chunks);
+                        self.maybe_emit_osc(&mut chunks);
                         self.state = ParserState::Normal;
                     } else {
                         self.buffer.push(0x1b);
@@ -261,7 +270,7 @@ impl PtyStreamPreprocessor {
         }
     }
 
-    fn maybe_emit_osc7(&mut self, chunks: &mut Vec<StreamChunk>) {
+    fn maybe_emit_osc(&mut self, chunks: &mut Vec<StreamChunk>) {
         let s = String::from_utf8_lossy(&self.buffer);
         if let Some(rest) = s.strip_prefix("7;") {
             // Format: file://hostname/path
@@ -270,6 +279,22 @@ impl PtyStreamPreprocessor {
             {
                 let path = percent_decode(&after_scheme[slash_idx..]);
                 chunks.push(StreamChunk::Osc7Cwd(path));
+            }
+        } else if let Some(rest) = s.strip_prefix("133;") {
+            let mut parts = rest.split(';');
+            let kind = parts.next().unwrap_or("");
+            match kind {
+                "A" => chunks.push(StreamChunk::Osc133(Osc133Mark::PromptStart)),
+                "B" => chunks.push(StreamChunk::Osc133(Osc133Mark::PromptEnd)),
+                "C" => chunks.push(StreamChunk::Osc133(Osc133Mark::CommandStart)),
+                "D" => {
+                    let exit_code = parts
+                        .next()
+                        .filter(|p| !p.is_empty() && !p.contains('='))
+                        .and_then(|p| p.parse::<i32>().ok());
+                    chunks.push(StreamChunk::Osc133(Osc133Mark::CommandFinished(exit_code)));
+                }
+                _ => {}
             }
         }
         self.buffer.clear();
@@ -476,6 +501,37 @@ mod tests {
         pre.push_plain_filter(b'x');
         assert!(pre.plain_tail.len() <= 260);
         assert!(pre.plain_tail.ends_with('x'));
+    }
+
+    #[test]
+    fn parses_osc133_prompt_marks_and_exit_codes() {
+        let mut pre = PtyStreamPreprocessor::default();
+        let seq = concat!(
+            "\x1b]133;A\x07user@host:~$ \x1b]133;B;aid=7\x1b\\",
+            "ls /nope\r\n",
+            "\x1b]133;C\x07err\r\n",
+            "\x1b]133;D;2;err=1\x07",
+            "\x1b]133;D\x1b\\",
+        );
+        let res = pre.process(seq.as_bytes());
+        let marks: Vec<Osc133Mark> = res
+            .chunks
+            .into_iter()
+            .filter_map(|c| match c {
+                StreamChunk::Osc133(m) => Some(m),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            marks,
+            vec![
+                Osc133Mark::PromptStart,
+                Osc133Mark::PromptEnd,
+                Osc133Mark::CommandStart,
+                Osc133Mark::CommandFinished(Some(2)),
+                Osc133Mark::CommandFinished(None),
+            ]
+        );
     }
 }
 

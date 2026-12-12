@@ -52,6 +52,34 @@ fn default_blur_refresh_hz() -> u32 {
     30
 }
 
+fn default_find_bar_opacity() -> f32 {
+    0.72
+}
+
+fn default_find_bar_border_radius() -> f32 {
+    24.0
+}
+
+fn default_find_bar_blur() -> f32 {
+    0.45
+}
+
+fn default_find_bar_refraction() -> f32 {
+    0.55
+}
+
+pub fn default_sftp_local_start_dir() -> String {
+    std::env::var("HOME")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "/".to_string())
+}
+
+pub fn default_sftp_remote_start_dir() -> String {
+    "/".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -72,6 +100,14 @@ pub struct Config {
     pub refraction_strength: f32,
     #[serde(default = "default_blur_refresh_hz")]
     pub blur_refresh_hz: u32,
+    #[serde(default = "default_find_bar_opacity")]
+    pub find_bar_opacity: f32,
+    #[serde(default = "default_find_bar_border_radius")]
+    pub find_bar_border_radius: f32,
+    #[serde(default = "default_find_bar_blur")]
+    pub find_bar_blur: f32,
+    #[serde(default = "default_find_bar_refraction")]
+    pub find_bar_refraction: f32,
     pub gradient_angle: f32,
     pub gradient_intensity: f32,
 
@@ -110,6 +146,12 @@ pub struct Config {
     pub x11_compositor_blur: bool,
     #[serde(default)]
     pub macos_liquid_glass: bool,
+    #[serde(default = "default_sftp_local_start_dir")]
+    pub sftp_local_start_dir: String,
+    #[serde(default = "default_sftp_remote_start_dir")]
+    pub sftp_remote_start_dir: String,
+    #[serde(default)]
+    pub sftp_show_hidden: bool,
 
     pub palette: [[u8; 3]; 16],
 }
@@ -131,6 +173,10 @@ impl Default for Config {
             blur_strength: default_blur_strength(),
             refraction_strength: default_refraction_strength(),
             blur_refresh_hz: default_blur_refresh_hz(),
+            find_bar_opacity: default_find_bar_opacity(),
+            find_bar_border_radius: default_find_bar_border_radius(),
+            find_bar_blur: default_find_bar_blur(),
+            find_bar_refraction: default_find_bar_refraction(),
             gradient_angle: 135.0,
             gradient_intensity: 0.30,
 
@@ -166,6 +212,9 @@ impl Default for Config {
             scrollback_lines: 10_000,
             x11_compositor_blur: false,
             macos_liquid_glass: false,
+            sftp_local_start_dir: default_sftp_local_start_dir(),
+            sftp_remote_start_dir: default_sftp_remote_start_dir(),
+            sftp_show_hidden: false,
 
             palette: preset.palette,
         }
@@ -650,6 +699,10 @@ impl Config {
         self.blur_strength = self.blur_strength.clamp(0.0, 1.0);
         self.refraction_strength = self.refraction_strength.clamp(0.0, 1.0);
         self.blur_refresh_hz = self.blur_refresh_hz.clamp(5, 120);
+        self.find_bar_opacity = self.find_bar_opacity.clamp(0.15, 1.0);
+        self.find_bar_border_radius = self.find_bar_border_radius.clamp(0.0, 32.0);
+        self.find_bar_blur = self.find_bar_blur.clamp(0.0, 1.0);
+        self.find_bar_refraction = self.find_bar_refraction.clamp(0.0, 1.0);
         self.gradient_angle = self.gradient_angle.rem_euclid(360.0);
         self.gradient_intensity = self.gradient_intensity.clamp(0.0, 1.0);
         self.border_radius = self.border_radius.clamp(0.0, 48.0);
@@ -695,6 +748,36 @@ impl Config {
 
     pub fn blur_refresh_interval(&self) -> std::time::Duration {
         std::time::Duration::from_secs_f64(1.0 / self.blur_refresh_hz.clamp(5, 120) as f64)
+    }
+
+    pub fn resolved_sftp_local_dir(&self) -> PathBuf {
+        let trimmed = self.sftp_local_start_dir.trim();
+        let home = std::env::var("HOME")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let resolved = if trimmed.is_empty() {
+            home.unwrap_or_else(|| "/".to_string())
+        } else if trimmed == "~" {
+            home.unwrap_or_else(|| "/".to_string())
+        } else if let Some(rest) = trimmed.strip_prefix("~/") {
+            match home {
+                Some(h) => format!("{}/{}", h.trim_end_matches('/'), rest),
+                None => format!("/{rest}"),
+            }
+        } else {
+            trimmed.to_string()
+        };
+        PathBuf::from(resolved)
+    }
+
+    pub fn resolved_sftp_remote_dir(&self) -> String {
+        let trimmed = self.sftp_remote_start_dir.trim();
+        if trimmed.is_empty() {
+            "/".to_string()
+        } else {
+            trimmed.to_string()
+        }
     }
 }
 
@@ -870,6 +953,77 @@ mod tests {
         cfg.apply_theme(&light);
         assert!(cfg.is_light_theme());
         assert!(cfg.opacity >= 0.88);
+    }
+
+    #[test]
+    fn find_bar_glass_settings_default_clamp_and_roundtrip() {
+        let mut cfg = Config::default();
+        assert!((cfg.find_bar_opacity - 0.72).abs() < f32::EPSILON);
+        assert!((cfg.find_bar_border_radius - 24.0).abs() < f32::EPSILON);
+        assert!((cfg.find_bar_blur - 0.45).abs() < f32::EPSILON);
+        assert!((cfg.find_bar_refraction - 0.55).abs() < f32::EPSILON);
+
+        cfg.find_bar_opacity = 0.01;
+        cfg.find_bar_border_radius = 99.0;
+        cfg.find_bar_blur = 2.0;
+        cfg.find_bar_refraction = -1.0;
+        cfg.clamp_values();
+
+        assert!((cfg.find_bar_opacity - 0.15).abs() < f32::EPSILON);
+        assert!((cfg.find_bar_border_radius - 32.0).abs() < f32::EPSILON);
+        assert!((cfg.find_bar_blur - 1.0).abs() < f32::EPSILON);
+        assert!((cfg.find_bar_refraction - 0.0).abs() < f32::EPSILON);
+
+        let encoded = toml::to_string_pretty(&cfg).unwrap();
+        let decoded: Config = toml::from_str(&encoded).unwrap();
+        assert!((decoded.find_bar_opacity - 0.15).abs() < f32::EPSILON);
+        assert!((decoded.find_bar_border_radius - 32.0).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn sftp_start_dir_defaults_expansion_and_roundtrip() {
+        let mut cfg = Config::default();
+        assert_eq!(cfg.resolved_sftp_remote_dir(), "/");
+        if let Ok(home) = std::env::var("HOME")
+            && !home.trim().is_empty()
+        {
+            assert_eq!(cfg.resolved_sftp_local_dir(), PathBuf::from(home.trim()));
+        }
+
+        // Empty local falls back cleanly to HOME (or "/").
+        cfg.sftp_local_start_dir = "   ".to_string();
+        let fallback_local = cfg.resolved_sftp_local_dir();
+        assert!(!fallback_local.as_os_str().is_empty());
+
+        // Tilde expansion.
+        cfg.sftp_local_start_dir = "~/Projects".to_string();
+        if let Ok(home) = std::env::var("HOME")
+            && !home.trim().is_empty()
+        {
+            assert_eq!(
+                cfg.resolved_sftp_local_dir(),
+                PathBuf::from(format!("{}/Projects", home.trim().trim_end_matches('/')))
+            );
+        }
+
+        // Empty remote falls back to "/".
+        cfg.sftp_remote_start_dir = " ".to_string();
+        assert_eq!(cfg.resolved_sftp_remote_dir(), "/");
+
+        // Backwards-compatible legacy config without SFTP fields.
+        let legacy: Config = toml::from_str("border_radius = 12.0\n").unwrap();
+        assert_eq!(legacy.resolved_sftp_remote_dir(), "/");
+        assert!(!legacy.resolved_sftp_local_dir().as_os_str().is_empty());
+        assert!(!legacy.sftp_show_hidden);
+
+        // Custom roundtrip.
+        cfg.sftp_local_start_dir = "/tmp".to_string();
+        cfg.sftp_remote_start_dir = "/var/www".to_string();
+        cfg.sftp_show_hidden = true;
+        let decoded: Config = toml::from_str(&toml::to_string_pretty(&cfg).unwrap()).unwrap();
+        assert_eq!(decoded.resolved_sftp_local_dir(), PathBuf::from("/tmp"));
+        assert_eq!(decoded.resolved_sftp_remote_dir(), "/var/www");
+        assert!(decoded.sftp_show_hidden);
     }
 }
 

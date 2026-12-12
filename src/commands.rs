@@ -35,6 +35,12 @@ pub const SLASH_COMMANDS: &[SlashCommandSpec] = &[
         category: CommandCategory::Tools,
     },
     SlashCommandSpec {
+        name: "/sftp",
+        usage: "/sftp [host]",
+        description: "Open the two-pane SFTP file browser for a saved SSH host",
+        category: CommandCategory::Tools,
+    },
+    SlashCommandSpec {
         name: "/exit",
         usage: "/exit",
         description: "Close the current pane/tab or exit the terminal",
@@ -84,8 +90,20 @@ pub const SLASH_COMMANDS: &[SlashCommandSpec] = &[
     },
     SlashCommandSpec {
         name: "/split",
-        usage: "/split [h|v]",
-        description: "Split the active pane horizontally (h) or vertically (v)",
+        usage: "/split [h|v|balance]",
+        description: "Split active pane (h/v) or equalize split ratios (balance)",
+        category: CommandCategory::Session,
+    },
+    SlashCommandSpec {
+        name: "/zoom",
+        usage: "/zoom",
+        description: "Toggle zoom on the active split pane",
+        category: CommandCategory::Session,
+    },
+    SlashCommandSpec {
+        name: "/sync",
+        usage: "/sync",
+        description: "Broadcast keyboard & paste input to all panes in active tab",
         category: CommandCategory::Session,
     },
     SlashCommandSpec {
@@ -152,6 +170,12 @@ pub const SLASH_COMMANDS: &[SlashCommandSpec] = &[
         name: "/export",
         usage: "/export [file.txt|md]",
         description: "Save terminal output & scrollback to a .txt or .md file",
+        category: CommandCategory::Tools,
+    },
+    SlashCommandSpec {
+        name: "/find",
+        usage: "/find [query]",
+        description: "Find in terminal (-c case, -r regex, -w word, :q close)",
         category: CommandCategory::Tools,
     },
     SlashCommandSpec {
@@ -233,6 +257,7 @@ pub fn matching_autocomplete(buf: &str) -> Vec<AutocompleteItem> {
             return [
                 ("h", "Split horizontally (side-by-side left | right)"),
                 ("v", "Split vertically (stacked top / bottom)"),
+                ("balance", "Equalize all split pane ratios in the active tab"),
             ]
             .into_iter()
             .filter(|(dir, _)| arg_q.is_empty() || dir.starts_with(&arg_q))
@@ -299,6 +324,7 @@ pub fn matching_autocomplete(buf: &str) -> Vec<AutocompleteItem> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ParsedSlashCommand {
     Ssh,
+    Sftp(Option<String>),
     Exit,
     Min,
     Max,
@@ -307,6 +333,10 @@ pub enum ParsedSlashCommand {
     NewTab,
     NewWin,
     Split(SplitDirection),
+    SplitBalance,
+    Zoom,
+    Sync,
+    Find(Option<String>),
     Rename(Option<String>),
     Resize,
     Python,
@@ -339,6 +369,7 @@ pub fn parse_slash_command(raw: &str) -> ParsedSlashCommand {
 
     match cmd.as_str() {
         "/ssh" => ParsedSlashCommand::Ssh,
+        "/sftp" => ParsedSlashCommand::Sftp(arg),
         "/exit" => ParsedSlashCommand::Exit,
         "/min" => ParsedSlashCommand::Min,
         "/max" => ParsedSlashCommand::Max,
@@ -346,13 +377,14 @@ pub fn parse_slash_command(raw: &str) -> ParsedSlashCommand {
         "/pin" => ParsedSlashCommand::Pin,
         "/newtab" => ParsedSlashCommand::NewTab,
         "/newwin" => ParsedSlashCommand::NewWin,
-        "/split" => {
-            let dir = match arg.as_deref().map(|s| s.to_lowercase()).as_deref() {
-                Some("v") | Some("vertical") => SplitDirection::Vertical,
-                _ => SplitDirection::Horizontal,
-            };
-            ParsedSlashCommand::Split(dir)
-        }
+        "/split" => match arg.as_deref().map(|s| s.to_lowercase()).as_deref() {
+            Some("balance") | Some("eq") | Some("equal") => ParsedSlashCommand::SplitBalance,
+            Some("v") | Some("vertical") => ParsedSlashCommand::Split(SplitDirection::Vertical),
+            _ => ParsedSlashCommand::Split(SplitDirection::Horizontal),
+        },
+        "/zoom" => ParsedSlashCommand::Zoom,
+        "/sync" => ParsedSlashCommand::Sync,
+        "/find" => ParsedSlashCommand::Find(arg),
         "/rename" => ParsedSlashCommand::Rename(arg),
         "/resize" => ParsedSlashCommand::Resize,
         "/python" => ParsedSlashCommand::Python,
@@ -414,10 +446,21 @@ mod tests {
     #[test]
     fn parse_commands_correctly() {
         assert_eq!(parse_slash_command("/split v"), ParsedSlashCommand::Split(SplitDirection::Vertical));
+        assert_eq!(parse_slash_command("/split balance"), ParsedSlashCommand::SplitBalance);
+        assert_eq!(parse_slash_command("/split eq"), ParsedSlashCommand::SplitBalance);
+        assert_eq!(parse_slash_command("/zoom"), ParsedSlashCommand::Zoom);
+        assert_eq!(parse_slash_command("/sync"), ParsedSlashCommand::Sync);
+        assert_eq!(parse_slash_command("/find err"), ParsedSlashCommand::Find(Some("err".into())));
+        assert_eq!(parse_slash_command("/find"), ParsedSlashCommand::Find(None));
         assert_eq!(parse_slash_command("/opacity 75"), ParsedSlashCommand::Opacity(Some(75)));
         assert_eq!(parse_slash_command("/rename dev"), ParsedSlashCommand::Rename(Some("dev".into())));
         assert_eq!(parse_slash_command("/max"), ParsedSlashCommand::Max);
         assert_eq!(parse_slash_command("/frosty"), ParsedSlashCommand::Frosty);
+        assert_eq!(parse_slash_command("/sftp"), ParsedSlashCommand::Sftp(None));
+        assert_eq!(
+            parse_slash_command("/sftp prod"),
+            ParsedSlashCommand::Sftp(Some("prod".into()))
+        );
     }
 }
 
