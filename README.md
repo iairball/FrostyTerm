@@ -31,8 +31,9 @@ FrostyTerm combines a native `wgpu` + WGSL frosted-glass renderer with a fast VT
 
 ### Frosted Glass & Native Compositing
 - **Custom WGSL Frosted Glass Shader:** Rounded-corner SDF window framing, customizable accent gradients, toggleable micro-grain texture, and an inset accent border with zero titlebar clutter.
-- **Native macOS Liquid Glass (macOS 26+):** Opt-in native behind-window glass effect (with automatic fallback to standard frosted glass on older macOS versions).
-- **Opt-In Background Blur & Refraction:** Live desktop backdrop blur with adjustable blur strength, edge refraction, and a `5 Hz – 120 Hz` refresh rate slider.
+- **Native macOS Liquid Glass (macOS 26+):** Opt-in native behind-window glass effect (with automatic fallback on older macOS versions, cleanly gated on Linux).
+- **Opt-In Background Blur & Refraction (X11):** Live desktop backdrop blur with adjustable blur strength, edge refraction, and a `5 Hz – 120 Hz` refresh rate slider (cleanly gated on Wayland/macOS).
+- **Liquid-Glass Floating Pills:** Translucent, buttonless capsule overlays for the in-terminal **Find Bar** and **Keyring Autofill Prompt**, with customizable Find bar opacity, corner radius, blur, and refraction in `/config`.
 - **Smart Snap / Tile Behavior:** Automatically switches to sharp 90° corners and full opacity when snapped, tiled, or maximized (independently configurable).
 - **14 Built-In Themes + Custom Picker:** Includes *Frost Glass*, *Cyber Cyan*, *Catppuccin Mocha*, *Tokyo Night*, *Nordic Ice*, *Midnight Rose*, *Dracula Violet*, *Emerald Matrix*, *Gruvbox Amber*, *Sunset Coral*, *Solarized Mist*, *Solarized Dark*, *Solarized Light*, and *Monochrome Obsidian*.
 
@@ -43,11 +44,14 @@ FrostyTerm combines a native `wgpu` + WGSL frosted-glass renderer with a fast VT
 - **Clickable Hyperlinks & File Paths:** `Ctrl+Click` (Linux) or `Cmd+Click` (macOS) opens URLs, OSC-8 hyperlinks, and local `file:line:col` paths directly in your editor.
 
 ### Built-In Workflow & Productivity Tools
+- **Two-Pane SFTP File Browser (`/sftp`):** Persistent PTY-backed SFTP client reusing saved `/ssh` profiles and OS Keyring credentials—featuring local & remote navigation, customizable default start paths, a `.* Hidden` dotfiles toggle, `Shift`/`Ctrl`/`Cmd+Click` multi-selection, in-modal cross-pane drag-and-drop, and external OS file drop-to-upload.
+- **Liquid-Glass In-Terminal Find Bar (`/find`):** Buttonless capsule search bar with inline flags (`-c` case-sensitive, `-r` regex, `-w` whole-word, `:q` close), keyboard navigation, and GPU match highlights.
+- **Quick Command Palette (`Ctrl+Shift+P` / `Cmd+Shift+P`):** Fuzzy-searchable launcher across all `/` commands, themes, saved SSH hosts, SFTP sessions, and directory bookmarks.
 - **Path-Safe `/` Command Palette:** Typing `/` on an empty prompt opens a live-filtered command palette with `Tab` completion—while typing filesystem paths like `/usr/bin` or `/etc/hosts` automatically dismisses the popup and passes straight to your shell.
-- **`/frosty` System & Session Card:** Full-pane animated snowflake and system/theme fetch card (`OS`, `CPU`, `Memory`, `GPU`, `Display`, `Theme`, `Font`, `Shell`, and session uptime).
+- **`/frosty` Live System & Session Card:** Full-pane fetch view with FrostyTerm's official transparent logo and live 3-second updates (`OS`, `CPU`, `Memory`, `GPU`, `Display`, `Theme`, `Font`, `Shell`, and session uptime).
 - **`/python` Scratchpad:** `nano`-inspired Python 3 editor with line numbers, `Tab` indentation, and one-key **Save**, **Run**, and **Run & Save** actions.
-- **OS Keyring Credential Autofill:** Stores `sudo` and `/ssh` passwords securely inside **GNOME Keyring** or **macOS Keychain** (never in plain text) and offers a cursor-anchored autofill prompt when requested.
-- **Tabs, Splits & Session Restore:** Horizontal and vertical split panes with draggable dividers, custom tab names, background command completion notifications (`> 5s`), and optional session restoration.
+- **OS Keyring Credential Autofill:** Stores `sudo` and `/ssh` passwords securely inside **GNOME Keyring** or **macOS Keychain** (never in plain text) and offers a liquid-glass autofill prompt when requested.
+- **Tabs, Splits, Zoom, Sync & Persistent Geometry:** Horizontal/vertical splits with `/split balance`, `/zoom` pane zoom, `/sync` input broadcasting, instant font zoom, drag-and-drop shell-quoted file paths, persistent window size/position restoration, and optional session restore.
 
 ---
 
@@ -156,9 +160,13 @@ Type `/` on an empty shell prompt to open the interactive command palette:
 | `/opacity <0-100>` | Customization | Adjust frosted window opacity percentage |
 | `/newtab` | Tabs & Panes | Open a new terminal tab |
 | `/newwin` | Tabs & Panes | Open a new terminal window |
-| `/split [h\|v]` | Tabs & Panes | Split the active pane horizontally (`h`) or vertically (`v`) |
+| `/split [h\|v\|balance]` | Tabs & Panes | Split active pane (`h`/`v`) or equalize split ratios (`balance`) |
+| `/zoom` | Tabs & Panes | Toggle zoom on the active split pane |
+| `/sync` | Tabs & Panes | Broadcast keyboard & paste input to all panes in the active tab |
 | `/rename <name>` | Tabs & Panes | Rename the active tab (leave blank in modal to reset) |
 | `/ssh` | Tools & Workflow | Manage saved SSH profiles, keyring passwords, and connect |
+| `/sftp [host]` | Tools & Workflow | Open the two-pane SFTP file browser for a saved SSH host |
+| `/find [query]` | Tools & Workflow | Find in terminal (`-c` case, `-r` regex, `-w` word, `:q` close) |
 | `/python` | Tools & Workflow | Open the Python 3 scratchpad (Save / Run / Run & Save) |
 | `/history` | Tools & Workflow | Searchable command history popup |
 | `/bookmark` | Tools & Workflow | Save and jump to bookmarked directories |
@@ -183,9 +191,14 @@ Type `/` on an empty shell prompt to open the interactive command palette:
 | :--- | :--- | :--- |
 | Copy selection / Smart interrupt | `Ctrl+Shift+C` or `Ctrl+C` (when selected) | `Cmd+C` or `Ctrl+C` (when selected) |
 | Paste clipboard | `Ctrl+Shift+V` or Middle-Click | `Cmd+V` or Middle-Click |
+| Quick Command Palette | `Ctrl+Shift+P` | `Cmd+Shift+P` |
+| Find bar toggle | `Ctrl+Shift+F` | `Cmd+F` |
 | New tab / Close pane or tab | `Ctrl+Shift+T` / `Ctrl+Shift+W` | `Cmd+T` / `Cmd+W` |
 | Cycle tabs | `Ctrl+Tab` / `Ctrl+Shift+Tab` | `Ctrl+Tab` / `Ctrl+Shift+Tab` |
 | Switch split panes | `Alt + Arrow Keys` | `Option + Arrow Keys` |
+| Pane Zoom toggle | `Ctrl+Shift+Z` | `Cmd+Shift+Z` |
+| Font size zoom / reset | `Ctrl` + `=` / `-` / `0` or `Ctrl+Scroll` | `Cmd` + `=` / `-` / `0` or `Cmd+Scroll` |
+| Jump between prompts | `Ctrl+Shift+↑` / `↓` | `Cmd+↑` / `↓` |
 | Drag borderless window | Top edge or `Alt + Left-Click` | Top edge or `Option + Left-Click` |
 | Open URL or file path | `Ctrl + Click` | `Cmd + Click` |
 | Scrollback page up / down | `Shift+PageUp` / `Shift+PageDown` | `Shift+PageUp` / `Shift+PageDown` |
